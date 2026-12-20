@@ -43,6 +43,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
+import jp.nuits.echomuse.board.AreaMaster
+import jp.nuits.echomuse.board.BoardRegion
+import jp.nuits.echomuse.board.BoardSnapshot
+import jp.nuits.echomuse.board.BoardUrls
+import jp.nuits.echomuse.board.RegionOption
+import jp.nuits.echomuse.board.boardHttpGet
+import jp.nuits.echomuse.board.buildPrecipText
+import jp.nuits.echomuse.board.infoIntervalMs
+import jp.nuits.echomuse.board.parseActiveWarnings
+import jp.nuits.echomuse.board.parseAreaMaster
+import jp.nuits.echomuse.board.parseForecastAreas
+import jp.nuits.echomuse.board.parseGeocode
+import jp.nuits.echomuse.board.parseTempPoint
+import jp.nuits.echomuse.board.parseWarningCityCodes
+import jp.nuits.echomuse.board.parseWeeklyForecast
 import jp.nuits.echomuse.audio.AndroidPcm24kTrack
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ble.AndroidBlePairingServer
@@ -74,6 +89,8 @@ import jp.nuits.echomuse.wakeword.WakeSensitivity
 import jp.nuits.echomuse.wakeword.WakeWordDetector
 import org.json.JSONObject
 import java.io.File
+import java.time.LocalDate
+import java.time.LocalDateTime
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -131,6 +148,13 @@ data class EchoMuseUiState(
     val nightDimEnabled: Boolean = false,
     val kioskEnabled: Boolean = true,
     val wakeDiagLogEnabled: Boolean = true,
+    val boardEnabled: Boolean = true,
+    /** Selected board region; null = not selected (board stays empty). */
+    val boardRegion: BoardRegion? = null,
+    val boardPrefOptions: List<RegionOption> = emptyList(),
+    val boardAreaOptions: List<RegionOption> = emptyList(),
+    val boardCityOptions: List<RegionOption> = emptyList(),
+    val board: BoardSnapshot = BoardSnapshot(),
     val videoCallEnabled: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
     val liveVideoActive: Boolean = false,
@@ -183,6 +207,12 @@ object EchoMuseRuntime {
     private var tokenRotateJob: Job? = null
     private var audioLoopJob: Job? = null
     private var diagWatchJob: Job? = null
+    private var boardJob: Job? = null
+    private var boardRefreshJob: Job? = null
+    @Volatile
+    private var areaMasterCache: AreaMaster? = null
+    @Volatile
+    private var lastRegionOptionsLog: String? = null
 
     private val callLock = Any()
     private var nextCallGen: Long = 0L
@@ -296,6 +326,19 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity"
     private const val KEY_KIOSK_ENABLED = "kiosk_enabled"
     private const val KEY_DIAG_LOG_ENABLED = "diag_log_enabled"
+    private const val KEY_BOARD_ENABLED = "board_enabled"
+    private const val KEY_BOARD_PREF_CODE = "board_pref_code"
+    private const val KEY_BOARD_PREF_NAME = "board_pref_name"
+    private const val KEY_BOARD_AREA_CODE = "board_area_code"
+    private const val KEY_BOARD_AREA_NAME = "board_area_name"
+    private const val KEY_BOARD_CITY_CODE = "board_city_code"
+    private const val KEY_BOARD_CITY_NAME = "board_city_name"
+    private const val KEY_BOARD_TEMP_CODE = "board_temp_code"
+    private const val KEY_BOARD_TEMP_NAME = "board_temp_name"
+    private const val KEY_BOARD_LAT = "board_lat"
+    private const val KEY_BOARD_LON = "board_lon"
+    private const val KEY_BOARD_GEO_CITY = "board_geo_city"
+    private const val AREA_MASTER_FILE = "jma_area_master.json"
     private val SESSION_LIMIT_CHOICES_SEC = listOf(300, 600, 900, 1800, 3600)
 
     private fun prefs() = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -311,9 +354,59 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         val kiosk = p.getBoolean(KEY_KIOSK_ENABLED, true)
         val diagLog = p.getBoolean(KEY_DIAG_LOG_ENABLED, true)
-        _state.update {
-            it.copy(sessionLimitSec = limit, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog)
+        val board = p.getBoolean(KEY_BOARD_ENABLED, true)
+        // Board region: absent keys mean "not selected" (the default);
+        // the board shows nothing until the user picks a region.
+        val prefCode = p.getString(KEY_BOARD_PREF_CODE, null)
+        val region = if (prefCode.isNullOrEmpty()) {
+            null
+        } else {
+            BoardRegion(
+                prefCode = prefCode,
+                prefName = p.getString(KEY_BOARD_PREF_NAME, "") ?: "",
+                areaCode = p.getString(KEY_BOARD_AREA_CODE, "") ?: "",
+                areaName = p.getString(KEY_BOARD_AREA_NAME, "") ?: "",
+                cityCode = p.getString(KEY_BOARD_CITY_CODE, "") ?: "",
+                cityName = p.getString(KEY_BOARD_CITY_NAME, "") ?: "",
+                tempPointCode = p.getString(KEY_BOARD_TEMP_CODE, "") ?: "",
+                tempPointName = p.getString(KEY_BOARD_TEMP_NAME, "") ?: "",
+                lat = p.getString(KEY_BOARD_LAT, null)?.toDoubleOrNull() ?: 0.0,
+                lon = p.getString(KEY_BOARD_LON, null)?.toDoubleOrNull() ?: 0.0,
+            )
         }
+        _state.update {
+            it.copy(sessionLimitSec = limit, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, boardRegion = region)
+        }
+        diagLog(
+            "Diag: Board region loaded: " + (region?.let {
+                "pref=${it.prefCode}(${it.prefName}) area=${it.areaCode}(${it.areaName}) " +
+                    "city=${it.cityCode}(${it.cityName})"
+            } ?: "not selected")
+        )
+    }
+
+    private fun persistBoardRegion(region: BoardRegion?) {
+        val e = prefs()?.edit() ?: return
+        if (region == null) {
+            e.remove(KEY_BOARD_PREF_CODE).remove(KEY_BOARD_PREF_NAME)
+                .remove(KEY_BOARD_AREA_CODE).remove(KEY_BOARD_AREA_NAME)
+                .remove(KEY_BOARD_CITY_CODE).remove(KEY_BOARD_CITY_NAME)
+                .remove(KEY_BOARD_TEMP_CODE).remove(KEY_BOARD_TEMP_NAME)
+                .remove(KEY_BOARD_LAT).remove(KEY_BOARD_LON)
+                .remove(KEY_BOARD_GEO_CITY)
+        } else {
+            e.putString(KEY_BOARD_PREF_CODE, region.prefCode)
+                .putString(KEY_BOARD_PREF_NAME, region.prefName)
+                .putString(KEY_BOARD_AREA_CODE, region.areaCode)
+                .putString(KEY_BOARD_AREA_NAME, region.areaName)
+                .putString(KEY_BOARD_CITY_CODE, region.cityCode)
+                .putString(KEY_BOARD_CITY_NAME, region.cityName)
+                .putString(KEY_BOARD_TEMP_CODE, region.tempPointCode)
+                .putString(KEY_BOARD_TEMP_NAME, region.tempPointName)
+                .putString(KEY_BOARD_LAT, region.lat.toString())
+                .putString(KEY_BOARD_LON, region.lon.toString())
+        }
+        e.apply()
     }
 
     fun refreshPermissions() {
@@ -492,6 +585,120 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         if (_state.value.wakeDiagLogEnabled == enabled) return
         _state.update { it.copy(wakeDiagLogEnabled = enabled) }
         prefs()?.edit()?.putBoolean(KEY_DIAG_LOG_ENABLED, enabled)?.apply()
+    }
+
+    fun setBoardEnabled(enabled: Boolean) {
+        if (_state.value.boardEnabled == enabled) return
+        _state.update { it.copy(boardEnabled = enabled) }
+        prefs()?.edit()?.putBoolean(KEY_BOARD_ENABLED, enabled)?.apply()
+        diagLog("Diag: Board enabled -> " + enabled)
+        if (enabled) {
+            launchBoardRefresh()
+        }
+    }
+
+    /** One-shot board refresh (cancels any in-flight event refresh). */
+    private fun launchBoardRefresh() {
+        boardRefreshJob?.cancel()
+        boardRefreshJob = scope.launch {
+            try {
+                refreshBoard()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Board refresh failed", e)
+            }
+        }
+    }
+
+    // ---- Board region selection (settings cycles) ----
+
+    /** Applies a new region: persist, drop the old region's data, refresh. */
+    private fun applyBoardRegion(region: BoardRegion?) {
+        _state.update { it.copy(boardRegion = region, board = BoardSnapshot()) }
+        persistBoardRegion(region)
+        diagLog(
+            "Diag: Board region -> " + (region?.let {
+                "pref=${it.prefCode}(${it.prefName}) area=${it.areaCode}(${it.areaName}) " +
+                    "city=${it.cityCode}(${it.cityName})"
+            } ?: "not selected")
+        )
+        launchBoardRefresh()
+    }
+
+    fun cycleBoardRegionPref() {
+        val options = _state.value.boardPrefOptions
+        if (options.isEmpty()) {
+            diagLog("Diag: Board region pref cycle ignored (options not loaded)")
+            launchBoardRefresh()
+            return
+        }
+        val current = _state.value.boardRegion
+        val idx = options.indexOfFirst { it.code == current?.prefCode }
+        // Cycle order: not selected -> options[0] -> ... -> last -> not selected.
+        val next: RegionOption? = when {
+            idx < 0 && current == null -> options.first()
+            idx < 0 -> options.first()
+            idx + 1 < options.size -> options[idx + 1]
+            else -> null
+        }
+        if (next == null) {
+            if (current != null) applyBoardRegion(null)
+            return
+        }
+        val master = areaMasterCache
+        val areas = master?.officeAreas?.get(next.code).orEmpty()
+        val area = areas.firstOrNull() ?: RegionOption(next.code, next.name)
+        val cities = master?.areaCities?.get(area.code).orEmpty()
+        val city = cities.firstOrNull() ?: RegionOption("", "")
+        applyBoardRegion(
+            BoardRegion(
+                prefCode = next.code,
+                prefName = next.name,
+                areaCode = area.code,
+                areaName = area.name,
+                cityCode = city.code,
+                cityName = city.name,
+            )
+        )
+    }
+
+    fun cycleBoardRegionArea() {
+        val current = _state.value.boardRegion ?: return
+        val options = _state.value.boardAreaOptions.ifEmpty {
+            areaMasterCache?.officeAreas?.get(current.prefCode).orEmpty()
+        }
+        if (options.size < 2) return
+        val idx = options.indexOfFirst { it.code == current.areaCode }
+        val next = options[(idx + 1) % options.size]
+        val cities = areaMasterCache?.areaCities?.get(next.code).orEmpty()
+        val city = cities.firstOrNull() ?: RegionOption("", "")
+        applyBoardRegion(
+            current.copy(
+                areaCode = next.code,
+                areaName = next.name,
+                cityCode = city.code,
+                cityName = city.name,
+                lat = 0.0,
+                lon = 0.0,
+            )
+        )
+    }
+
+    fun cycleBoardRegionCity() {
+        val current = _state.value.boardRegion ?: return
+        val options = _state.value.boardCityOptions
+        if (options.size < 2) return
+        val idx = options.indexOfFirst { it.code == current.cityCode }
+        val next = options[(idx + 1) % options.size]
+        applyBoardRegion(
+            current.copy(
+                cityCode = next.code,
+                cityName = next.name,
+                lat = 0.0,
+                lon = 0.0,
+            )
+        )
     }
 
     // Diagnostic logging helper (settings toggle: 診断ログ). Event/transition
@@ -1528,6 +1735,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         ensureTokenRotationLoop()
         ensureAvatarSyncLoop()
         ensureDiagWatch()
+        ensureBoardLoop()
         if (_state.value.hasMicPermission) {
             ensureAudioLoop()
         }
@@ -1552,6 +1760,235 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 prevPairing = st.pairingWindowOpen
             }
         }
+    }
+
+    // Standby board (weather / warnings). Fetching follows the tablet
+    // boards' cadence: warnings and the precipitation sentence ride the
+    // info cadence (15 min from 04:30 to 10:00, hourly otherwise); the
+    // forecast refreshes hourly. Fetches are skipped while a call is
+    // active; failures keep the last values. With no region selected,
+    // only the region candidate lists are maintained and the board
+    // itself stays empty.
+    private fun ensureBoardLoop() {
+        if (boardJob?.isActive == true) return
+        boardJob = scope.launch {
+            while (isActive) {
+                val cycleMs = infoIntervalMs(LocalDateTime.now())
+                try {
+                    if (_state.value.boardEnabled && _state.value.callPhase == CallPhase.IDLE) {
+                        refreshBoard()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Board refresh failed", e)
+                }
+                delay(cycleMs)
+            }
+        }
+    }
+
+    /** JMA area master: memory -> disk cache -> network (and re-cache). */
+    private fun loadAreaMaster(): AreaMaster? {
+        areaMasterCache?.let { return it }
+        val ctx = appContext ?: return null
+        val file = File(ctx.filesDir, AREA_MASTER_FILE)
+        if (file.isFile) {
+            try {
+                val parsed = parseAreaMaster(file.readText(Charsets.UTF_8))
+                areaMasterCache = parsed
+                return parsed
+            } catch (e: Exception) {
+                Log.w(TAG, "Board area master cache parse failed", e)
+            }
+        }
+        val body = boardHttpGet(BoardUrls.JMA_AREA_MASTER, 20_000, BoardUrls.BOARD_UA)
+            ?: return null
+        return try {
+            val parsed = parseAreaMaster(body)
+            areaMasterCache = parsed
+            try {
+                file.writeText(body, Charsets.UTF_8)
+            } catch (_: Exception) {
+            }
+            diagLog("Diag: Board area master loaded offices=" + parsed.offices.size)
+            parsed
+        } catch (e: Exception) {
+            Log.w(TAG, "Board area master parse failed", e)
+            null
+        }
+    }
+
+    /** True while [region] is still the selected one (same pref/area/city). */
+    private fun regionStillCurrent(region: BoardRegion): Boolean {
+        val cur = _state.value.boardRegion ?: return false
+        return cur.prefCode == region.prefCode &&
+            cur.areaCode == region.areaCode &&
+            cur.cityCode == region.cityCode
+    }
+
+    private fun updateRegionOptions(
+        prefOptions: List<RegionOption>,
+        areaOptions: List<RegionOption>,
+        cityOptions: List<RegionOption>,
+    ) {
+        val st = _state.value
+        if (st.boardPrefOptions == prefOptions &&
+            st.boardAreaOptions == areaOptions &&
+            st.boardCityOptions == cityOptions
+        ) {
+            return
+        }
+        _state.update {
+            it.copy(
+                boardPrefOptions = prefOptions,
+                boardAreaOptions = areaOptions,
+                boardCityOptions = cityOptions,
+            )
+        }
+        val sig = "prefs=${prefOptions.size} areas=${areaOptions.size} cities=${cityOptions.size}"
+        if (sig != lastRegionOptionsLog) {
+            lastRegionOptionsLog = sig
+            diagLog("Diag: Board region options $sig")
+        }
+    }
+
+    private fun refreshBoard() {
+        val master = loadAreaMaster()
+        val prefOptions = master?.offices ?: _state.value.boardPrefOptions
+        val region = _state.value.boardRegion
+        if (region == null) {
+            updateRegionOptions(prefOptions, emptyList(), emptyList())
+            if (_state.value.board != BoardSnapshot()) {
+                _state.update { it.copy(board = BoardSnapshot()) }
+            }
+            return
+        }
+        var areaOptions = _state.value.boardAreaOptions
+        var cityOptions = _state.value.boardCityOptions
+
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - _state.value.board.forecastFetchedAtMs >= 55 * 60_000L) {
+            val body = boardHttpGet(region.forecastUrl, 15_000, BoardUrls.BOARD_UA)
+            if (body != null && regionStillCurrent(region)) {
+                try {
+                    // The feed's temperature point drives the heading;
+                    // adopt it before parsing so temps resolve at once.
+                    var effective = region
+                    val point = parseTempPoint(body)
+                    if (point != null &&
+                        (point.code != region.tempPointCode || point.name != region.tempPointName)
+                    ) {
+                        effective = region.copy(
+                            tempPointCode = point.code,
+                            tempPointName = point.name,
+                        )
+                        _state.update { it.copy(boardRegion = effective) }
+                        persistBoardRegion(effective)
+                        diagLog("Diag: Board temp point -> " + point.code + "(" + point.name + ")")
+                    }
+                    val days = parseWeeklyForecast(body, LocalDate.now(), effective)
+                    if (days.isNotEmpty() && regionStillCurrent(effective)) {
+                        _state.update {
+                            it.copy(
+                                board = it.board.copy(
+                                    weekly = days,
+                                    forecastFetchedAtMs = System.currentTimeMillis(),
+                                )
+                            )
+                        }
+                        diagLog("Diag: Board forecast updated days=" + days.size)
+                    }
+                    if (master != null) {
+                        val valid = master.officeAreas[region.prefCode]
+                            .orEmpty().map { it.code }.toSet() + region.prefCode
+                        val feedAreas = parseForecastAreas(body, region.prefCode, valid)
+                        if (feedAreas.isNotEmpty()) areaOptions = feedAreas
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Board forecast parse failed", e)
+                }
+            }
+        }
+        val warnBody = boardHttpGet(region.warningUrl, 15_000, BoardUrls.BOARD_UA)
+        if (warnBody != null && regionStillCurrent(region)) {
+            try {
+                val w = parseActiveWarnings(
+                    warnBody, region.cityCode, region.areaCode, region.cityName,
+                )
+                _state.update {
+                    it.copy(
+                        board = it.board.copy(
+                            warningText = w.text,
+                            warningLevel = w.level,
+                            specialWarning = w.special,
+                            infoFetchedAtMs = System.currentTimeMillis(),
+                        )
+                    )
+                }
+                diagLog("Diag: Board warnings level=" + w.level + " codes=" + w.codes)
+            } catch (e: Exception) {
+                Log.w(TAG, "Board warning parse failed", e)
+            }
+            if (master != null) {
+                val feedCodes = parseWarningCityCodes(warnBody).toSet()
+                val masterCities = master.areaCities[region.areaCode].orEmpty()
+                val filtered = masterCities.filter { it.code in feedCodes }
+                cityOptions = filtered.ifEmpty { masterCities }
+            }
+        }
+        // Resolve the municipality coordinates (for the precipitation
+        // sentence) whenever they are missing or belong to another city.
+        var effectiveRegion = _state.value.boardRegion
+        if (effectiveRegion != null && regionStillCurrent(region) &&
+            (effectiveRegion.lat == 0.0 && effectiveRegion.lon == 0.0 ||
+                prefs()?.getString(KEY_BOARD_GEO_CITY, null) != effectiveRegion.cityCode) &&
+            effectiveRegion.cityName.isNotEmpty()
+        ) {
+            val geoBody = boardHttpGet(
+                BoardUrls.geocodeUrl(effectiveRegion.cityName), 15_000, BoardUrls.BOARD_UA,
+            )
+            val coords = geoBody?.let {
+                try {
+                    parseGeocode(it, effectiveRegion.prefName)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Board geocode parse failed", e)
+                    null
+                }
+            }
+            if (coords != null && regionStillCurrent(region)) {
+                val updated = effectiveRegion.copy(lat = coords.first, lon = coords.second)
+                _state.update { it.copy(boardRegion = updated) }
+                persistBoardRegion(updated)
+                prefs()?.edit()?.putString(KEY_BOARD_GEO_CITY, updated.cityCode)?.apply()
+                diagLog(
+                    "Diag: Board geocode " + updated.cityName +
+                        " -> " + coords.first + "," + coords.second
+                )
+                effectiveRegion = updated
+            }
+        }
+        val meteoRegion = effectiveRegion
+        if (meteoRegion != null && regionStillCurrent(region) &&
+            !(meteoRegion.lat == 0.0 && meteoRegion.lon == 0.0)
+        ) {
+            val meteoBody = boardHttpGet(
+                BoardUrls.openMeteoUrl(meteoRegion.lat, meteoRegion.lon),
+                15_000, BoardUrls.BOARD_UA,
+            )
+            if (meteoBody != null && regionStillCurrent(region)) {
+                try {
+                    val text = buildPrecipText(meteoBody, LocalDateTime.now())
+                    if (text != null && text != _state.value.board.precipText) {
+                        _state.update { it.copy(board = it.board.copy(precipText = text)) }
+                        diagLog("Diag: Board precip: " + text)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Board precip parse failed", e)
+                }
+            }
+        }
+        updateRegionOptions(prefOptions, areaOptions, cityOptions)
     }
 
     private fun ensureAvatarSyncLoop() {
