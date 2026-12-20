@@ -43,11 +43,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
+import jp.nuits.echomuse.board.ActiveWarnings
 import jp.nuits.echomuse.board.AreaMaster
 import jp.nuits.echomuse.board.BoardRegion
 import jp.nuits.echomuse.board.BoardSnapshot
 import jp.nuits.echomuse.board.BoardUrls
 import jp.nuits.echomuse.board.RegionOption
+import jp.nuits.echomuse.board.applyBoardStaleness
 import jp.nuits.echomuse.board.boardHttpGet
 import jp.nuits.echomuse.board.buildPrecipText
 import jp.nuits.echomuse.board.infoIntervalMs
@@ -209,6 +211,13 @@ object EchoMuseRuntime {
     private var diagWatchJob: Job? = null
     private var boardJob: Job? = null
     private var boardRefreshJob: Job? = null
+
+    /** Warning result currently published on the board (mirrors the
+     *  warning fields of the state snapshot) and the differing raw
+     *  result seen once, awaiting a confirming second sighting
+     *  (hysteresis against band flapping). */
+    private var publishedWarnings: ActiveWarnings = ActiveWarnings()
+    private var pendingWarningSig: String? = null
     @Volatile
     private var areaMasterCache: AreaMaster? = null
     @Volatile
@@ -616,6 +625,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     /** Applies a new region: persist, drop the old region's data, refresh. */
     private fun applyBoardRegion(region: BoardRegion?) {
         _state.update { it.copy(boardRegion = region, board = BoardSnapshot()) }
+        publishedWarnings = ActiveWarnings()
+        pendingWarningSig = null
         persistBoardRegion(region)
         diagLog(
             "Diag: Board region -> " + (region?.let {
@@ -1766,9 +1777,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     // boards' cadence: warnings and the precipitation sentence ride the
     // info cadence (15 min from 04:30 to 10:00, hourly otherwise); the
     // forecast refreshes hourly. Fetches are skipped while a call is
-    // active; failures keep the last values. With no region selected,
-    // only the region candidate lists are maintained and the board
-    // itself stays empty.
+    // active; failures keep the last values, but only for up to
+    // BOARD_STALE_MS (3h) — past that the element is hidden rather
+    // than shown stale. With no region selected, only the region
+    // candidate lists are maintained and the board itself stays empty.
     private fun ensureBoardLoop() {
         if (boardJob?.isActive == true) return
         boardJob = scope.launch {
@@ -1853,6 +1865,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
+    /** Identity of a warning result for the publish hysteresis. */
+    private fun warningSignature(w: ActiveWarnings): String =
+        w.codes.joinToString(",") + "|" + w.level + "|" + w.special + "|" + (w.text ?: "")
+
     private fun refreshBoard() {
         val master = loadAreaMaster()
         val prefOptions = master?.offices ?: _state.value.boardPrefOptions
@@ -1866,6 +1882,22 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         var areaOptions = _state.value.boardAreaOptions
         var cityOptions = _state.value.boardCityOptions
+
+        // Freshness: hide elements whose source has not been refreshed
+        // successfully for over BOARD_STALE_MS instead of showing stale
+        // data (e.g. during a JMA outage or after a feed format
+        // change). A success later in this same pass brings them back.
+        val stale = applyBoardStaleness(_state.value.board, System.currentTimeMillis())
+        if (stale.hidWeekly || stale.hidPrecip || stale.hidWarnings) {
+            _state.update { it.copy(board = stale.board) }
+            if (stale.hidWarnings) {
+                publishedWarnings = ActiveWarnings()
+                pendingWarningSig = null
+            }
+            if (stale.hidWeekly) diagLog("Diag: Board stale: weekly forecast hidden")
+            if (stale.hidPrecip) diagLog("Diag: Board stale: precip hidden")
+            if (stale.hidWarnings) diagLog("Diag: Board stale: warnings hidden")
+        }
 
         val nowMs = System.currentTimeMillis()
         if (nowMs - _state.value.board.forecastFetchedAtMs >= 55 * 60_000L) {
@@ -1916,17 +1948,51 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val w = parseActiveWarnings(
                     warnBody, region.cityCode, region.areaCode, region.cityName,
                 )
+                // Hysteresis: a raw result that differs from the
+                // published one is published only after the same raw
+                // result is seen twice in a row, so a transient feed
+                // reordering cannot flap the band. The fetch itself
+                // succeeded either way, so the info timestamp (the
+                // freshness clock for the band) always advances.
+                val rawSig = warningSignature(w)
+                val publish = when {
+                    rawSig == warningSignature(publishedWarnings) -> {
+                        pendingWarningSig = null
+                        false
+                    }
+                    rawSig == pendingWarningSig -> {
+                        publishedWarnings = w
+                        pendingWarningSig = null
+                        true
+                    }
+                    else -> {
+                        pendingWarningSig = rawSig
+                        false
+                    }
+                }
                 _state.update {
-                    it.copy(
-                        board = it.board.copy(
+                    var b = it.board.copy(
+                        infoFetchedAtMs = System.currentTimeMillis(),
+                    )
+                    if (publish) {
+                        b = b.copy(
                             warningText = w.text,
                             warningLevel = w.level,
                             specialWarning = w.special,
-                            infoFetchedAtMs = System.currentTimeMillis(),
                         )
-                    )
+                    }
+                    it.copy(board = b)
                 }
-                diagLog("Diag: Board warnings level=" + w.level + " codes=" + w.codes)
+                diagLog(
+                    "Diag: Board warnings raw level=" + w.level + " codes=" + w.codes +
+                        " published level=" + publishedWarnings.level +
+                        " codes=" + publishedWarnings.codes +
+                        when {
+                            publish -> " (published)"
+                            pendingWarningSig != null -> " (change pending)"
+                            else -> ""
+                        }
+                )
             } catch (e: Exception) {
                 Log.w(TAG, "Board warning parse failed", e)
             }
@@ -1979,9 +2045,19 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             if (meteoBody != null && regionStillCurrent(region)) {
                 try {
                     val text = buildPrecipText(meteoBody, LocalDateTime.now())
-                    if (text != null && text != _state.value.board.precipText) {
-                        _state.update { it.copy(board = it.board.copy(precipText = text)) }
-                        diagLog("Diag: Board precip: " + text)
+                    if (text != null) {
+                        // The fetch succeeded: advance the freshness
+                        // clock even when the sentence is unchanged.
+                        val changed = text != _state.value.board.precipText
+                        _state.update {
+                            it.copy(
+                                board = it.board.copy(
+                                    precipText = text,
+                                    precipFetchedAtMs = System.currentTimeMillis(),
+                                )
+                            )
+                        }
+                        if (changed) diagLog("Diag: Board precip: " + text)
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Board precip parse failed", e)

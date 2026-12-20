@@ -71,6 +71,7 @@ data class BoardSnapshot(
     val specialWarning: Boolean = false,
     val forecastFetchedAtMs: Long = 0L,
     val infoFetchedAtMs: Long = 0L,
+    val precipFetchedAtMs: Long = 0L,
 )
 
 /** One selectable region entry (JMA code + display name). */
@@ -438,30 +439,20 @@ private fun findR8Area(items: JSONArray?, code: String): JSONObject? {
 fun parseActiveWarnings(body: String, cityCode: String, areaCode: String, cityName: String): ActiveWarnings {
     val reportsJson = JSONArray(body)
     val reports = (0 until reportsJson.length()).map { reportsJson.getJSONObject(it) }
-        .sortedBy { parseJmaTime(it.optString("reportDatetime", "")) }
-    val active = LinkedHashSet<String>()
+    // The feed carries several telegram products (dataTypeCode:
+    // VPWW58/60/61 ...) side by side. Each product announces only its
+    // own area's changes and lists "no warnings" for the rest, so a
+    // "no warnings" entry must only clear warnings announced by the
+    // SAME product. Replay each product on its own (in time order)
+    // and take the union; mixing all products into one replay makes
+    // the result depend on the array order of same-time telegrams.
+    val byProduct = LinkedHashMap<String, MutableList<JSONObject>>()
     for (rep in reports) {
-        if (parseJmaTime(rep.optString("reportDatetime", "")) == 0L) continue
-        val warn = rep.optJSONObject("warning") ?: continue
-        val area = findR8Area(warn.optJSONArray("class20Items"), cityCode)
-            ?: findR8Area(warn.optJSONArray("class10Items"), areaCode)
-            ?: continue
-        val kinds = area.optJSONArray("kinds") ?: continue
-        for (k in 0 until kinds.length()) {
-            val kind = kinds.getJSONObject(k)
-            val code = kind.optString("code", "")
-            val status = kind.optString("status", "")
-            if (code.isEmpty()) {
-                if (status.contains("なし")) active.clear()
-                continue
-            }
-            if (status == "解除") {
-                active.remove(code)
-            } else {
-                // 発表 / 継続 (anything else counts as still in effect)
-                active.add(code)
-            }
-        }
+        byProduct.getOrPut(rep.optString("dataTypeCode", "")) { mutableListOf() }.add(rep)
+    }
+    val active = LinkedHashSet<String>()
+    for ((_, productReports) in byProduct) {
+        active.addAll(replayProductWarnings(productReports, cityCode, areaCode))
     }
     if (active.isEmpty()) return ActiveWarnings()
     val named = active.map { it to warningName(it) }
@@ -491,6 +482,43 @@ fun parseActiveWarnings(body: String, cityCode: String, areaCode: String, cityNa
     )
 }
 
+/** Replays one telegram product's reports in time order and returns
+ *  the warning codes it leaves in effect for the municipality (or,
+ *  falling back, the area). A "no warnings" entry clears only this
+ *  product's own set. */
+private fun replayProductWarnings(
+    reports: List<JSONObject>,
+    cityCode: String,
+    areaCode: String,
+): Set<String> {
+    val sorted = reports.sortedBy { parseJmaTime(it.optString("reportDatetime", "")) }
+    val active = LinkedHashSet<String>()
+    for (rep in sorted) {
+        if (parseJmaTime(rep.optString("reportDatetime", "")) == 0L) continue
+        val warn = rep.optJSONObject("warning") ?: continue
+        val area = findR8Area(warn.optJSONArray("class20Items"), cityCode)
+            ?: findR8Area(warn.optJSONArray("class10Items"), areaCode)
+            ?: continue
+        val kinds = area.optJSONArray("kinds") ?: continue
+        for (k in 0 until kinds.length()) {
+            val kind = kinds.getJSONObject(k)
+            val code = kind.optString("code", "")
+            val status = kind.optString("status", "")
+            if (code.isEmpty()) {
+                if (status.contains("なし")) active.clear()
+                continue
+            }
+            if (status == "解除") {
+                active.remove(code)
+            } else {
+                // 発表 / 継続 (anything else counts as still in effect)
+                active.add(code)
+            }
+        }
+    }
+    return active
+}
+
 /** Municipality codes appearing in an r8 warning feed, in feed order. */
 fun parseWarningCityCodes(body: String): List<String> {
     val reportsJson = JSONArray(body)
@@ -504,6 +532,62 @@ fun parseWarningCityCodes(body: String): List<String> {
         }
     }
     return seen.toList()
+}
+
+// ---------------------------------------------------------------------
+// Freshness: board elements whose source has not been refreshed
+// successfully for over BOARD_STALE_MS are hidden instead of being
+// shown stale. The normal cadence tops out at one hour, so three
+// hours without a success means the data can no longer be trusted
+// (e.g. a JMA outage or a feed format change). Elements that were
+// never fetched successfully stay hidden, as before.
+// ---------------------------------------------------------------------
+
+/** Board data older than this is hidden rather than shown stale. */
+const val BOARD_STALE_MS: Long = 3 * 60 * 60_000L
+
+/** True when [fetchedAtMs] is a real success time and [nowMs] is at
+ *  most [staleMs] past it. The boundary itself still counts as
+ *  fresh; only *over* [staleMs] is stale. */
+fun boardDataFresh(fetchedAtMs: Long, nowMs: Long, staleMs: Long = BOARD_STALE_MS): Boolean =
+    fetchedAtMs > 0L && nowMs - fetchedAtMs <= staleMs
+
+/** Result of [applyBoardStaleness]: the (possibly reduced) snapshot
+ *  plus which elements were hidden by this call. */
+data class BoardStalenessResult(
+    val board: BoardSnapshot,
+    val hidWeekly: Boolean,
+    val hidPrecip: Boolean,
+    val hidWarnings: Boolean,
+)
+
+/** Returns [board] with every stale element blanked out. Fetch
+ *  timestamps are kept as they are (they record the last success). */
+fun applyBoardStaleness(
+    board: BoardSnapshot,
+    nowMs: Long,
+    staleMs: Long = BOARD_STALE_MS,
+): BoardStalenessResult {
+    val hidWeekly = board.weekly.isNotEmpty() &&
+        !boardDataFresh(board.forecastFetchedAtMs, nowMs, staleMs)
+    val hidPrecip = board.precipText != null &&
+        !boardDataFresh(board.precipFetchedAtMs, nowMs, staleMs)
+    val hidWarnings = board.warningText != null &&
+        !boardDataFresh(board.infoFetchedAtMs, nowMs, staleMs)
+    if (!hidWeekly && !hidPrecip && !hidWarnings) {
+        return BoardStalenessResult(board, false, false, false)
+    }
+    var out = board
+    if (hidWeekly) out = out.copy(weekly = emptyList())
+    if (hidPrecip) out = out.copy(precipText = null)
+    if (hidWarnings) {
+        out = out.copy(
+            warningText = null,
+            warningLevel = BoardAlertLevel.NONE,
+            specialWarning = false,
+        )
+    }
+    return BoardStalenessResult(out, hidWeekly, hidPrecip, hidWarnings)
 }
 
 // ---------------------------------------------------------------------

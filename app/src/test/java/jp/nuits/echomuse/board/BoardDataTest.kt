@@ -155,6 +155,41 @@ class BoardDataTest {
         assertNull(none.text)
     }
 
+    private fun warningReportP(time: String, product: String, kinds: String): String =
+        """{"reportDatetime":"$time","dataTypeCode":"$product","infoType":"発表","warning":{"class10Items":[{"areaCode":"130010","kinds":[$kinds]}],"class20Items":[{"areaCode":"1310100","kinds":[$kinds]}]}}"""
+
+    @Test
+    fun warningsPerProductReplayIsOrderIndependent() {
+        // Mirrors the real r8 feed: at the same report time one
+        // product keeps a high-seas advisory in effect while another
+        // product (announcing for a different area) lists "no
+        // warnings" for this city. The other product's "none" must
+        // not wipe the first product's advisory, in either order.
+        val seas = warningReportP(
+            "2026-12-20T10:27:00+09:00", "VPWW58",
+            """{"code":"15","status":"継続"}""",
+        )
+        val other = warningReportP(
+            "2026-12-20T10:27:00+09:00", "VPWW60",
+            """{"status":"発表警報・注意報はなし"}""",
+        )
+        for (body in listOf("[$seas,$other]", "[$other,$seas]")) {
+            val w = parseActiveWarnings(body, "1310100", "130010", "千代田区")
+            assertEquals(listOf("15"), w.codes)
+            assertEquals(BoardAlertLevel.ADVISORY, w.level)
+            assertEquals("千代田区に波浪注意報が発表されています", w.text)
+        }
+        // A "none" from the SAME product still clears its own set.
+        val cleared = "[" + seas + "," +
+            warningReportP(
+                "2026-12-20T11:27:00+09:00", "VPWW58",
+                """{"status":"発表警報・注意報はなし"}""",
+            ) + "," + other + "]"
+        val none = parseActiveWarnings(cleared, "1310100", "130010", "千代田区")
+        assertEquals(BoardAlertLevel.NONE, none.level)
+        assertNull(none.text)
+    }
+
     @Test
     fun warningsSpecialComesFirst() {
         val body = "[" +
@@ -227,6 +262,74 @@ class BoardDataTest {
             "この先2時間、雪が降り続きます",
             buildPrecipText(meteoJson(List(12) { 0.4 }, 71), now),
         )
+    }
+
+    @Test
+    fun boardStalenessBoundary() {
+        val t0 = 1_700_000_000_000L
+        val full = BoardSnapshot(
+            weekly = listOf(BoardDay("20日", "日", "100", 8, 3)),
+            precipText = "この先2時間、雨が降り続きます",
+            warningText = "千代田区に波浪注意報が発表されています",
+            warningLevel = BoardAlertLevel.ADVISORY,
+            forecastFetchedAtMs = t0,
+            infoFetchedAtMs = t0,
+            precipFetchedAtMs = t0,
+        )
+        // Just fetched: everything stays.
+        val fresh = applyBoardStaleness(full, t0 + 60_000L)
+        assertFalse(fresh.hidWeekly)
+        assertFalse(fresh.hidPrecip)
+        assertFalse(fresh.hidWarnings)
+        assertEquals(full, fresh.board)
+        // Exactly at the 3-hour boundary: still shown (only *over*
+        // the limit counts as stale).
+        val atLimit = applyBoardStaleness(full, t0 + BOARD_STALE_MS)
+        assertFalse(atLimit.hidWeekly)
+        assertFalse(atLimit.hidPrecip)
+        assertFalse(atLimit.hidWarnings)
+        // One millisecond over: every element is hidden.
+        val over = applyBoardStaleness(full, t0 + BOARD_STALE_MS + 1)
+        assertTrue(over.hidWeekly)
+        assertTrue(over.hidPrecip)
+        assertTrue(over.hidWarnings)
+        assertTrue(over.board.weekly.isEmpty())
+        assertNull(over.board.precipText)
+        assertNull(over.board.warningText)
+        assertEquals(BoardAlertLevel.NONE, over.board.warningLevel)
+        assertFalse(over.board.specialWarning)
+        // Timestamps still record the last success.
+        assertEquals(t0, over.board.forecastFetchedAtMs)
+        assertEquals(t0, over.board.infoFetchedAtMs)
+    }
+
+    @Test
+    fun boardStalenessIsPerElement() {
+        val t0 = 1_700_000_000_000L
+        val now = t0 + BOARD_STALE_MS + 1
+        val mixed = BoardSnapshot(
+            weekly = listOf(BoardDay("20日", "日", "100", 8, 3)),
+            precipText = "この先2時間、雨が降り続きます",
+            warningText = "千代田区に波浪注意報が発表されています",
+            warningLevel = BoardAlertLevel.ADVISORY,
+            forecastFetchedAtMs = now, // forecast just refreshed
+            infoFetchedAtMs = t0, // warnings long stale
+            precipFetchedAtMs = t0, // precip long stale
+        )
+        val r = applyBoardStaleness(mixed, now)
+        assertFalse(r.hidWeekly)
+        assertTrue(r.hidPrecip)
+        assertTrue(r.hidWarnings)
+        assertEquals(1, r.board.weekly.size)
+        // Never fetched successfully (timestamp 0) counts as stale
+        // even when a value is somehow present.
+        val never = applyBoardStaleness(
+            BoardSnapshot(precipText = "x", precipFetchedAtMs = 0L), now,
+        )
+        assertTrue(never.hidPrecip)
+        // An empty board is a no-op.
+        val empty = applyBoardStaleness(BoardSnapshot(), now)
+        assertFalse(empty.hidWeekly || empty.hidPrecip || empty.hidWarnings)
     }
 
     @Test

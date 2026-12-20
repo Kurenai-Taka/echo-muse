@@ -1263,6 +1263,23 @@ class MainActivity : Activity() {
         }
     }
 
+    // v8.3: the portrait shift alone left the weekly panel's temperature
+    // row dipping under the info band (temps bottom 452 vs band top 444).
+    // When the band is visible, also lift the weekly panel inside the
+    // portrait group by 16px (352 -> 336): temps bottom becomes 436,
+    // which stays above the band even at the burn-in drift's worst
+    // downward shift (+4). The avatar rim ends at 332 inside the group,
+    // so a 4px gap remains. No band -> 352, exactly the old layout.
+    private fun setWeeklyBandOffset(bandVisible: Boolean) {
+        if (!::weeklyPanel.isInitialized) return
+        val lp = weeklyPanel.layoutParams as? FrameLayout.LayoutParams ?: return
+        val target = if (bandVisible) 336 else 352
+        if (lp.topMargin != target) {
+            lp.topMargin = target
+            weeklyPanel.layoutParams = lp
+        }
+    }
+
     private fun restartBand(
         warnText: String?,
         level: BoardAlertLevel,
@@ -1276,12 +1293,14 @@ class MainActivity : Activity() {
             infoBand.visibility = View.GONE
             infoBand.alpha = 1f
             setPortraitBandOffset(false)
+            setWeeklyBandOffset(false)
             return
         }
         infoBand.setBandStyle(level == BoardAlertLevel.WARNING)
         infoBand.alpha = 1f
         infoBand.visibility = View.VISIBLE
         setPortraitBandOffset(true)
+        setWeeklyBandOffset(true)
         bandJob = uiScope.launch {
             val t0 = SystemClock.uptimeMillis()
             suspend fun pause(ms: Long) {
