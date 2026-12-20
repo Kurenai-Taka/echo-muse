@@ -3,6 +3,7 @@ package jp.nuits.echomuse.ui
 import android.Manifest
 import jp.nuits.echomuse.R
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.Intent
@@ -23,6 +24,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -305,6 +307,10 @@ class MainActivity : Activity() {
     private lateinit var wakeSwitch: android.widget.Switch
     private lateinit var modeButtons: List<TextView>
     private lateinit var sensitivityButtons: Map<WakeSensitivity, TextView>
+    private lateinit var sessionLimitButtons: Map<Int, TextView>
+    private lateinit var kioskSwitch: android.widget.Switch
+    private lateinit var diagLogSwitch: android.widget.Switch
+    private lateinit var callRemainingText: TextView
 
     private var userScrolledUp = false
     private var lastAutoScrollResetJob: Job? = null
@@ -336,6 +342,7 @@ class MainActivity : Activity() {
         clockJob = uiScope.launch {
             while (isActive) {
                 updateClockText()
+                updateCallRemainingText()
                 walk.tick(standbyContainer.isShown && hasWindowFocus() && settingsOverlay.visibility != View.VISIBLE,
                     EchoMuseRuntime.state.value.nightDimEnabled)
                 delay(1000L)
@@ -536,7 +543,10 @@ class MainActivity : Activity() {
         val brand = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(label("Echo Muse", 24, true).apply { icon(R.drawable.ic_wave, 34, mint) })
-            micState = label("", 17, true).apply { setPadding(12, 0, 0, 0) }
+            micState = label("", 17, true).apply {
+                setPadding(12, 0, 0, 0)
+                setOnClickListener { EchoMuseRuntime.toggleSoftwareMicMuted() }
+            }
             addView(micState)
         }
         panel.place(brand, 40, 28, 310, 54)
@@ -609,6 +619,14 @@ class MainActivity : Activity() {
         place(callName, 484, 28, 276, 54)
         callMode = label("", 18).apply { setTextColor(0xFFB4C1DF.toInt()); gravity = Gravity.END or Gravity.CENTER_VERTICAL }
         place(callMode, 768, 28, 152, 54)
+        callRemainingText = label("", 28, true).apply {
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            setPadding(16, 0, 16, 0)
+            background = roundedBg(0xB3000000.toInt(), 20f)
+            visibility = View.INVISIBLE
+        }
+        place(callRemainingText, 24, 8, 248, 40)
         val orb = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             gradientType = GradientDrawable.RADIAL_GRADIENT
@@ -718,6 +736,7 @@ class MainActivity : Activity() {
             setOnClickListener { EchoMuseRuntime.hangupCall() }
         }
         place(hangup, 766, 382, 154, 64)
+        callRemainingText.bringToFront()
     }
 
     private fun buildSetupLayout() = FrameLayout(this).apply {
@@ -760,8 +779,8 @@ class MainActivity : Activity() {
         place(roundButton(R.drawable.ic_close, "閉じる") { overlay.visibility = View.GONE }, 866, 28, 54, 54)
         fun row(title: String, y: Int): LinearLayout {
             val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-            line.addView(label(title, 22).apply { gravity = Gravity.CENTER_VERTICAL }, LinearLayout.LayoutParams(0, 70, 1f))
-            place(line, 40, y, 880, 74)
+            line.addView(label(title, 22).apply { gravity = Gravity.CENTER_VERTICAL }, LinearLayout.LayoutParams(0, 42, 1f))
+            place(line, 40, y, 880, 42)
             if (y > 82) place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, 40, y, 880, 1)
             return line
         }
@@ -771,7 +790,7 @@ class MainActivity : Activity() {
                 background = roundedBg(0x12FFFFFF, 24f, 0x2BFFFFFF, 1)
                 setOnClickListener { action() }
             }
-            addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, 48).apply { marginStart = 14 })
+            addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, 40).apply { marginStart = 14 })
             return button
         }
         val modes = row("通話モード", 82)
@@ -787,26 +806,47 @@ class MainActivity : Activity() {
             switchMinWidth = 70
             setOnClickListener { EchoMuseRuntime.setWakeWordEnabled(isChecked) }
         }
-        row("「Hey Muse」で呼び出す", 156).addView(wakeSwitch, 80, 60)
-        val sensitivity = row("Hey Muse の感度", 230)
+        row("「Hey Muse」で呼び出す", 124).addView(wakeSwitch, 80, 40)
+        val sensitivity = row("Hey Muse の感度", 166)
         sensitivityButtons = mapOf(WakeSensitivity.LOW to "低", WakeSensitivity.DEFAULT to "標準",
             WakeSensitivity.HIGH to "高").mapValues { (level, name) ->
             sensitivity.option(name) { EchoMuseRuntime.setWakeSensitivity(level) }
         }
-        val pairing = row("Bluetooth ペアリング", 304)
+        val pairing = row("Bluetooth ペアリング", 208)
         pairStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
         pairing.addView(pairStatus)
         pairing.option("再ペアリング") {
             overlay.visibility = View.GONE
             EchoMuseRuntime.openSetupStep(2)
         }
-        val token = row("SDKトークン", 378)
+        val token = row("SDKトークン", 250)
         tokenStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
         token.addView(tokenStatus)
         token.option("変更") {
             overlay.visibility = View.GONE
             showTokenInputDialog()
         }
+        val sessionLimit = row("セッション上限", 292)
+        sessionLimitButtons = mapOf(300 to "5分", 600 to "10分", 900 to "15分",
+            1800 to "30分", 3600 to "60分").mapValues { (sec, name) ->
+            sessionLimit.option(name) { EchoMuseRuntime.setSessionLimitSec(sec) }
+        }
+        kioskSwitch = android.widget.Switch(context).apply {
+            contentDescription = "常時全面"
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
+            switchMinWidth = 70
+            setOnClickListener { EchoMuseRuntime.setKioskEnabled(isChecked) }
+        }
+        row("常時全面", 334).addView(kioskSwitch, 80, 40)
+        diagLogSwitch = android.widget.Switch(context).apply {
+            contentDescription = "診断ログ"
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
+            switchMinWidth = 70
+            setOnClickListener { EchoMuseRuntime.setWakeDiagLogEnabled(isChecked) }
+        }
+        row("診断ログ", 376).addView(diagLogSwitch, 80, 40)
     }
 
     private fun showTokenInputDialog() {
@@ -858,6 +898,23 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("キャンセル", null)
             .show()
+    }
+
+    private fun updateCallRemainingText() {
+        if (!::callRemainingText.isInitialized) return
+        val st = EchoMuseRuntime.state.value
+        val endsAt = st.callEndsAtElapsedMs
+        val text = if (st.callPhase != CallPhase.IDLE && endsAt > 0L) {
+            val remainMs = (endsAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            val totalSec = (remainMs + 999L) / 1000L
+            "残り %d:%02d".format(totalSec / 60, totalSec % 60)
+        } else {
+            ""
+        }
+        if (callRemainingText.text.toString() != text) {
+            callRemainingText.text = text
+        }
+        callRemainingText.visibility = if (text.isEmpty()) View.INVISIBLE else View.VISIBLE
     }
 
     private fun updateClockText() {
@@ -938,17 +995,49 @@ class MainActivity : Activity() {
             ScreenStage.SETUP -> renderSetup(st)
         }
         if (settingsOverlay.visibility == View.VISIBLE) renderSettings(st)
+        applyKioskMode(st.kioskEnabled)
+    }
+
+    // Kiosk (always-foreground): pin this task while the setting is on. The in-app
+    // settings overlay stays reachable, so the user can turn it off at any time.
+    // On builds where lock task is unavailable this silently falls back to normal.
+    private fun applyKioskMode(enabled: Boolean) {
+        try {
+            val am = getSystemService(ActivityManager::class.java) ?: return
+            val locked = am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+            if (enabled && !locked) {
+                try {
+                    startLockTask()
+                    EchoMuseRuntime.diagLog("Diag: Kiosk startLockTask ok")
+                } catch (e: Exception) {
+                    EchoMuseRuntime.diagLog("Diag: Kiosk startLockTask failed: " + e.message)
+                }
+            } else if (!enabled && locked) {
+                try {
+                    stopLockTask()
+                    EchoMuseRuntime.diagLog("Diag: Kiosk stopLockTask ok")
+                } catch (e: Exception) {
+                    EchoMuseRuntime.diagLog("Diag: Kiosk stopLockTask failed: " + e.message)
+                }
+            }
+        } catch (_: Exception) {
+            // Lock task not permitted on this device/build: continue unpinned.
+        }
     }
 
     private fun renderStandby(st: EchoMuseUiState) {
-        val muted = st.hardwareMicMuted
+        val muted = st.hardwareMicMuted || st.softwareMicMuted
         val blocked = muted && st.errorSeverity == ErrorSeverity.NONE
         standbyPrimaryCard.isEnabled = !blocked
         talk.isEnabled = !blocked
         val action = when (st.errorSeverity) {
             ErrorSeverity.AUTH_REQUIRED -> "再ペアリングを開始"
             ErrorSeverity.NETWORK_WARNING -> "再接続"
-            else -> if (blocked) "本体上部のボタンでマイクをON" else "タップして話す"
+            else -> when {
+                !blocked -> "タップして話す"
+                st.softwareMicMuted && !st.hardwareMicMuted -> "マイクアイコンをタップでON"
+                else -> "本体上部のボタンでマイクをON"
+            }
         }
         if (talk.text != action) {
             talk.text = action
@@ -1011,6 +1100,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderCall(st: EchoMuseUiState) {
+        updateCallRemainingText()
         callName.text = st.museName
         callMode.text = when {
             !st.videoCallEnabled -> "音声通話"
@@ -1146,6 +1236,9 @@ class MainActivity : Activity() {
         wakeSwitch.isChecked = st.wakeWordEnabled
         sensitivityButtons.forEach { (level, button) -> button.selectOption(level == st.wakeSensitivity) }
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
+        sessionLimitButtons.forEach { (sec, button) -> button.selectOption(sec == st.sessionLimitSec) }
+        kioskSwitch.isChecked = st.kioskEnabled
+        diagLogSwitch.isChecked = st.wakeDiagLogEnabled
         tokenStatus.text = if (st.hasSdkToken) "登録済み" else "未登録"
         pairStatus.text = st.bleName + " ・ " + if (st.isPaired) st.linkStatusText else "未接続"
     }

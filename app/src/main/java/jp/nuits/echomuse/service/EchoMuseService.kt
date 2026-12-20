@@ -119,13 +119,18 @@ data class EchoMuseUiState(
     val wakeSensitivity: WakeSensitivity = WakeSensitivity.DEFAULT,
     val wakeListeningActive: Boolean = false,
     val hardwareMicMuted: Boolean = false,
+    val softwareMicMuted: Boolean = false,
     val micRms: Int = 0,
     val lastWakeScore: Float = 0f,
     val callPhase: CallPhase = CallPhase.IDLE,
     val transcriptText: String = "",
     val hangupSeconds: Int = 0,
+    val sessionLimitSec: Int = 300,
+    val callEndsAtElapsedMs: Long = 0L,
     val pinnedNotice: String = "",
     val nightDimEnabled: Boolean = false,
+    val kioskEnabled: Boolean = true,
+    val wakeDiagLogEnabled: Boolean = true,
     val videoCallEnabled: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
     val liveVideoActive: Boolean = false,
@@ -177,6 +182,7 @@ object EchoMuseRuntime {
     private var avatarSyncOwnerKey: String = ""
     private var tokenRotateJob: Job? = null
     private var audioLoopJob: Job? = null
+    private var diagWatchJob: Job? = null
 
     private val callLock = Any()
     private var nextCallGen: Long = 0L
@@ -279,7 +285,35 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             }
         }
         refreshStateFromDisk()
+        loadPersistedPrefs()
         ensureBackgroundLoops()
+    }
+
+    // Small persisted UI preferences (session limit / wake sensitivity / kiosk),
+    // stored in SharedPreferences so they survive process restarts without a rebuild.
+    private const val PREFS_NAME = "echomuse_ui_prefs"
+    private const val KEY_SESSION_LIMIT_SEC = "session_limit_sec"
+    private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity"
+    private const val KEY_KIOSK_ENABLED = "kiosk_enabled"
+    private const val KEY_DIAG_LOG_ENABLED = "diag_log_enabled"
+    private val SESSION_LIMIT_CHOICES_SEC = listOf(300, 600, 900, 1800, 3600)
+
+    private fun prefs() = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun loadPersistedPrefs() {
+        val p = prefs() ?: return
+        val limit = p.getInt(KEY_SESSION_LIMIT_SEC, 300)
+            .takeIf { it in SESSION_LIMIT_CHOICES_SEC } ?: 300
+        val sensitivity = try {
+            WakeSensitivity.valueOf(p.getString(KEY_WAKE_SENSITIVITY, null) ?: WakeSensitivity.DEFAULT.name)
+        } catch (_: Exception) {
+            WakeSensitivity.DEFAULT
+        }
+        val kiosk = p.getBoolean(KEY_KIOSK_ENABLED, true)
+        val diagLog = p.getBoolean(KEY_DIAG_LOG_ENABLED, true)
+        _state.update {
+            it.copy(sessionLimitSec = limit, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog)
+        }
     }
 
     fun refreshPermissions() {
@@ -432,7 +466,42 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     fun setWakeSensitivity(next: WakeSensitivity) {
         if (_state.value.wakeSensitivity == next) return
         _state.update { it.copy(wakeSensitivity = next) }
+        prefs()?.edit()?.putString(KEY_WAKE_SENSITIVITY, next.name)?.apply()
         restartAudioLoop()
+    }
+
+    fun setSessionLimitSec(sec: Int) {
+        if (sec !in SESSION_LIMIT_CHOICES_SEC) return
+        if (_state.value.sessionLimitSec == sec) return
+        _state.update { it.copy(sessionLimitSec = sec) }
+        prefs()?.edit()?.putInt(KEY_SESSION_LIMIT_SEC, sec)?.apply()
+    }
+
+    fun toggleSoftwareMicMuted() {
+        _state.update { it.copy(softwareMicMuted = !it.softwareMicMuted) }
+        diagLog("Diag: softwareMicMuted -> " + _state.value.softwareMicMuted)
+    }
+
+    fun setKioskEnabled(enabled: Boolean) {
+        if (_state.value.kioskEnabled == enabled) return
+        _state.update { it.copy(kioskEnabled = enabled) }
+        prefs()?.edit()?.putBoolean(KEY_KIOSK_ENABLED, enabled)?.apply()
+    }
+
+    fun setWakeDiagLogEnabled(enabled: Boolean) {
+        if (_state.value.wakeDiagLogEnabled == enabled) return
+        _state.update { it.copy(wakeDiagLogEnabled = enabled) }
+        prefs()?.edit()?.putBoolean(KEY_DIAG_LOG_ENABLED, enabled)?.apply()
+    }
+
+    // Diagnostic logging helper (settings toggle: 診断ログ). Event/transition
+    // points only; unconditional error logs do not go through here.
+    fun diagLog(message: String) {
+        if (!_state.value.wakeDiagLogEnabled) return
+        try {
+            Log.i(TAG, message)
+        } catch (_: Exception) {
+        }
     }
 
     fun toggleNightDim() {
@@ -758,6 +827,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 s.copy(
                     callPhase = CallPhase.CONNECTING,
                     hangupSeconds = 0,
+                    callEndsAtElapsedMs = SystemClock.elapsedRealtime() + s.sessionLimitSec * 1000L,
                     transcriptText = "",
                     liveVideoActive = false,
                     videoTransport = "",
@@ -766,11 +836,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 )
             } else s
         }
+        diagLog("Diag: Call start sessionLimitSec=" + _state.value.sessionLimitSec)
 
         val launchedJob = scope.launch {
             val pm = appContext?.getSystemService(Context.POWER_SERVICE) as? PowerManager
             val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "echomuse:voicecall")?.apply {
-                acquire(310_000L)
+                acquire()
             }
             @Suppress("DEPRECATION")
             val screenWl = pm?.newWakeLock(
@@ -779,7 +850,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     PowerManager.ON_AFTER_RELEASE,
                 "echomuse:callscreen",
             )?.apply {
-                acquire(310_000L)
+                acquire()
             }
             var track: AndroidPcm24kTrack? = null
             var voiceLinkStop: CompletableDeferred<Unit>? = null
@@ -972,7 +1043,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         screen = true,
                         halfDuplex = true,
                         silenceTimer = silenceTimer,
-                        overallTimeoutSec = 300.0,
+                        overallTimeoutSec = _state.value.sessionLimitSec.toDouble(),
                         onRemoteCleanupFailed = { failedCallId, bodyBytes ->
                             enqueuePendingEndCall(ownerKey, failedCallId, bodyBytes)
                         },
@@ -1065,7 +1136,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             videoSink = h264Decoder,
                             halfDuplex = true,
                             silenceTimer = silenceTimer,
-                            overallTimeoutSec = 300.0,
+                            overallTimeoutSec = _state.value.sessionLimitSec.toDouble(),
                             onRemoteCleanupFailed = { failedCallId, bodyBytes ->
                                 enqueuePendingEndCall(ownerKey, failedCallId, bodyBytes)
                             },
@@ -1190,6 +1261,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         it.copy(
                             callPhase = CallPhase.IDLE,
                             hangupSeconds = 0,
+                            callEndsAtElapsedMs = 0L,
                             micRms = 0,
                             liveVideoActive = false,
                             videoTransport = "",
@@ -1200,6 +1272,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         ensurePrewarmedVoiceLink(delayMs = 500L)
                         triggerAvatarSync(delayMs = 1_500L)
                     }
+                    diagLog("Diag: Call end (call job finished)")
                 }
                 try {
                     if (screenWl?.isHeld == true) screenWl.release()
@@ -1261,6 +1334,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     fun hangupCall(reason: String = "user_hangup") {
+        diagLog("Diag: hangupCall reason=" + reason)
         var jobToCancel: Job? = null
         var voiceToStop: RealtimeVoiceCall? = null
         var videoToStop: RealtimeVideoCall? = null
@@ -1292,6 +1366,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             it.copy(
                 callPhase = CallPhase.IDLE,
                 hangupSeconds = 0,
+                callEndsAtElapsedMs = 0L,
                 micRms = 0,
                 liveVideoActive = false,
                 videoTransport = "",
@@ -1452,8 +1527,30 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         ensureLinkLoop()
         ensureTokenRotationLoop()
         ensureAvatarSyncLoop()
+        ensureDiagWatch()
         if (_state.value.hasMicPermission) {
             ensureAudioLoop()
+        }
+    }
+
+    // Diag: watch link / pairing-window state transitions and log them once per change.
+    private fun ensureDiagWatch() {
+        if (diagWatchJob?.isActive == true) return
+        diagWatchJob = scope.launch {
+            var prevLink: Boolean? = null
+            var prevPairing: Boolean? = null
+            _state.collect { st ->
+                val pl = prevLink
+                if (pl != null && pl != st.linkConnected) {
+                    diagLog("Diag: linkConnected -> " + st.linkConnected + " (" + st.linkStatusText + ")")
+                }
+                prevLink = st.linkConnected
+                val pp = prevPairing
+                if (pp != null && pp != st.pairingWindowOpen) {
+                    diagLog("Diag: pairingWindow -> " + if (st.pairingWindowOpen) "open" else "closed")
+                }
+                prevPairing = st.pairingWindowOpen
+            }
         }
     }
 
@@ -2043,6 +2140,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     private fun restartAudioLoop() {
+        diagLog("Diag: AudioLoop restart requested")
         val prev = audioLoopJob
         audioLoopJob = null
         ensureAudioLoop(waitForPrevious = prev)
@@ -2070,10 +2168,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     detector = WakeWordDetector(sensitivity)
                     record = AndroidMic24kCapture().openRecord()
                     record.startRecording()
+                    diagLog("Diag: AudioLoop start sensitivity=" + sensitivity)
 
                     val frameShorts = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES) // 960 samples @ 24 kHz = 40 ms
                     var zeroFrames = 0
                     var consecutiveReadErrors = 0
+                    // WakeDiag: diagnostic-only accumulators (no effect on detection behavior).
+                    var lastDiagLogMs = 0L
+                    var diagMaxRms = 0.0
 
                     while (isActive && _state.value.hasMicPermission) {
                         var readTotal = 0
@@ -2109,14 +2211,29 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         }
                         val hwMuted = zeroFrames >= 15 // >= 0.6s pure zero samples from privacy FPGA gate
 
+                        // WakeDiag: track the loudest frame RMS inside the current log window.
+                        try {
+                            var sumSq = 0.0
+                            for (i in 0 until readTotal) {
+                                val v = frameShorts[i].toDouble()
+                                sumSq += v * v
+                            }
+                            val rms = kotlin.math.sqrt(sumSq / readTotal)
+                            if (rms > diagMaxRms) diagMaxRms = rms
+                        } catch (_: Exception) {
+                        }
+
                         val callActive = isCallActive
                         if (callActive) {
-                            val pcmBytes = AndroidMic24kCapture.shortsToLittleEndianBytes(frameShorts, readTotal)
+                            val rawBytes = AndroidMic24kCapture.shortsToLittleEndianBytes(frameShorts, readTotal)
+                            // Software mute: replace the uplink PCM with silence.
+                            val pcmBytes = if (_state.value.softwareMicMuted) ByteArray(rawBytes.size) else rawBytes
                             preRollBuffer.pushFrame(pcmBytes, nowElapsed)
                         }
 
                         if (detectorResetRequested.compareAndSet(true, false)) {
                             detector.reset()
+                            diagLog("Diag: Detector reset (requested)")
                         }
 
                         val inCooldown = nowElapsed < _state.value.postHangupGuardUntilElapsedMs
@@ -2124,6 +2241,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         val shouldDetect = !callActive &&
                             !inCooldown &&
                             curState.wakeWordEnabled &&
+                            !curState.softwareMicMuted &&
                             curState.isPaired &&
                             curState.effectiveStage == ScreenStage.STANDBY &&
                             !hwMuted
@@ -2134,6 +2252,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         }
 
                         val cur = _state.value
+                        if (cur.hardwareMicMuted != hwMuted) {
+                            diagLog("Diag: hwMuted -> " + hwMuted + " zeroFrames=" + zeroFrames)
+                        }
                         if (woke || cur.wakeListeningActive != shouldDetect || cur.hardwareMicMuted != hwMuted) {
                             val score = if (woke) detector.takePeakScore() else 0f
                             _state.update { s ->
@@ -2145,8 +2266,34 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             }
                         }
 
+                        // WakeDiag: once every ~2 s, log why detection is (not) running.
+                        // Gated by the persisted setting; read fresh each time so the
+                        // settings toggle takes effect without restarting this loop.
+                        try {
+                            if (curState.wakeDiagLogEnabled && nowElapsed - lastDiagLogMs >= 2000L) {
+                                lastDiagLogMs = nowElapsed
+                                Log.i(
+                                    TAG,
+                                    "Diag: WakeDiag: shouldDetect=" + shouldDetect +
+                                        " callActive=" + callActive +
+                                        " inCooldown=" + inCooldown +
+                                        " wakeWordEnabled=" + curState.wakeWordEnabled +
+                                        " softwareMicMuted=" + curState.softwareMicMuted +
+                                        " isPaired=" + curState.isPaired +
+                                        " stage=" + curState.effectiveStage +
+                                        " hwMuted=" + hwMuted +
+                                        " zeroFrames=" + zeroFrames +
+                                        " maxRms=" + diagMaxRms.toInt() +
+                                        " peakScore=" + (detector?.takePeakScore() ?: 0f),
+                                )
+                                diagMaxRms = 0.0
+                            }
+                        } catch (_: Exception) {
+                        }
+
                         if (woke && !isCallActive) {
                             detector.reset()
+                            diagLog("Diag: Detector reset (wake detected)")
                             startVoiceCall()
                         }
                     }
