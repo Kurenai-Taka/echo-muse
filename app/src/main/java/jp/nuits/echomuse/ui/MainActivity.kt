@@ -272,6 +272,7 @@ class MainActivity : Activity() {
 
     // v7 board views (weather / warnings / railway info)
     private lateinit var standbyPortrait: FrameLayout
+    private lateinit var clockGroup: FrameLayout
     private lateinit var precipPanel: FrameLayout
     private lateinit var precipTextView: TextView
     private lateinit var weeklyPanel: FrameLayout
@@ -615,6 +616,7 @@ class MainActivity : Activity() {
             }
             place(precipPanel, 5, 214, 430, 64)
         }
+        clockGroup = clock
         panel.place(clock, 35, 88, 440, 208)
         clock.pivotY = 82f
         clock.pivotX = 172f
@@ -1280,6 +1282,34 @@ class MainActivity : Activity() {
         }
     }
 
+    // v8.4: the left group had no band offset, so the talk button's
+    // frame dipped under the info band (button bottom 446 vs band top
+    // 444, and 450 at the burn-in drift's worst downward shift +4).
+    // When the band is visible, lift the whole left group -- clock
+    // block and talk button -- by 10px (clock top 88 -> 78, talk top
+    // 372 -> 362): the button bottom becomes 436, which stays above
+    // the band even at the drift's worst (+4 -> 440 < 444). The
+    // group's internal spacing is untouched (precip panel bottom 356,
+    // talk top 362, the same 6px gap as without the band), and the
+    // walk swap only translates these views, so both the normal and
+    // swapped arrangements keep the same clearance. No band ->
+    // original margins, exactly the old layout.
+    private fun setLeftBandOffset(bandVisible: Boolean) {
+        if (!::clockGroup.isInitialized || !::talk.isInitialized) return
+        val clockLp = clockGroup.layoutParams as? FrameLayout.LayoutParams ?: return
+        val clockTarget = if (bandVisible) 78 else 88
+        if (clockLp.topMargin != clockTarget) {
+            clockLp.topMargin = clockTarget
+            clockGroup.layoutParams = clockLp
+        }
+        val talkLp = talk.layoutParams as? FrameLayout.LayoutParams ?: return
+        val talkTarget = if (bandVisible) 362 else 372
+        if (talkLp.topMargin != talkTarget) {
+            talkLp.topMargin = talkTarget
+            talk.layoutParams = talkLp
+        }
+    }
+
     private fun restartBand(
         warnText: String?,
         level: BoardAlertLevel,
@@ -1294,6 +1324,7 @@ class MainActivity : Activity() {
             infoBand.alpha = 1f
             setPortraitBandOffset(false)
             setWeeklyBandOffset(false)
+            setLeftBandOffset(false)
             return
         }
         infoBand.setBandStyle(level == BoardAlertLevel.WARNING)
@@ -1301,6 +1332,7 @@ class MainActivity : Activity() {
         infoBand.visibility = View.VISIBLE
         setPortraitBandOffset(true)
         setWeeklyBandOffset(true)
+        setLeftBandOffset(true)
         bandJob = uiScope.launch {
             val t0 = SystemClock.uptimeMillis()
             suspend fun pause(ms: Long) {
