@@ -14,13 +14,21 @@ Amazon Echo Show 5（第2世代 / `C76N8S` / コードネーム `cronos`、Linea
 
 Echo Show 5（横画面）の待受・設定・Web 設定ページと、スマートフォン（縦画面）の各画面です。地域名や予定のタイトルなどはマスクしています。
 
-| Echo 待受 | Echo 設定 | Echo Web 設定 |
-| --- | --- | --- |
-| ![Echo 待受](images/echo_standby.png) | ![Echo 設定](images/echo_settings.png) | ![Echo Web 設定](images/echo_websetup.png) |
+**Echo 待受**
+
+<img src="images/echo_standby.png" alt="Echo 待受" width="640">
+
+**Echo 設定**
+
+<img src="images/echo_settings.png" alt="Echo 設定" width="640">
+
+**Echo Web 設定**
+
+<img src="images/echo_websetup.png" alt="Echo Web 設定" width="640">
 
 | スマホ待受 | スマホ設定 | スマホ Web 設定 |
 | --- | --- | --- |
-| ![スマホ待受](images/oppo_standby.png) | ![スマホ設定](images/oppo_settings.png) | ![スマホ Web 設定](images/oppo_websetup.png) |
+| <img src="images/oppo_standby.png" alt="スマホ待受" width="230"> | <img src="images/oppo_settings.png" alt="スマホ設定" width="230"> | <img src="images/oppo_websetup.png" alt="スマホ Web 設定" width="200"> |
 
 ## フォークでの追加・変更点
 
