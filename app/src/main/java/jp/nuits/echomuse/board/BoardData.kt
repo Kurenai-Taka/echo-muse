@@ -52,6 +52,12 @@ data class BoardDay(
     val weatherCode: String,
     val tempMax: Int?,
     val tempMin: Int?,
+    /** True when [tempMax]/[tempMin] are the day's AMeDAS actual
+     *  extremes rather than forecast values (today's column after
+     *  17:00 — see the AMeDAS section below). The UI renders such
+     *  temperatures in light orange so actuals read differently
+     *  from the forecast columns. */
+    val tempsActual: Boolean = false,
 )
 
 enum class BoardAlertLevel { NONE, ADVISORY, WARNING }
@@ -124,7 +130,16 @@ data class BoardRegion(
 
 object BoardUrls {
     const val JMA_AREA_MASTER = "https://www.jma.go.jp/bosai/common/const/area.json"
+    const val JMA_AMEDAS_TABLE = "https://www.jma.go.jp/bosai/amedas/const/amedastable.json"
     const val BOARD_UA = "EchoMuseBoard/1.0"
+
+    /** One 3-hour block of AMeDAS point observations for a
+     *  station; [blockHour] is one of 0, 3, ..., 21 (local time). */
+    fun amedasPointUrl(stationCode: String, date: LocalDate, blockHour: Int): String {
+        val ymd = "%04d%02d%02d".format(date.year, date.monthValue, date.dayOfMonth)
+        return "https://www.jma.go.jp/bosai/amedas/data/point/" +
+            "$stationCode/${ymd}_${"%02d".format(blockHour)}.json"
+    }
 
     fun openMeteoUrl(lat: Double, lon: Double): String =
         "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
@@ -698,4 +713,82 @@ fun parseGeocode(body: String, prefName: String = ""): Pair<Double, Double>? {
 fun infoIntervalMs(now: LocalDateTime): Long {
     val mins = now.hour * 60 + now.minute
     return if (mins in 270 until 600) 15 * 60_000L else 60 * 60_000L
+}
+
+// ---------------------------------------------------------------------
+// AMeDAS actual temperatures for today's column.
+//
+// The 17:00 short-term forecast no longer carries today's
+// temperatures, so the weekly panel's today column would go blank
+// ("—") every evening. From 17:00 on, today's temperatures are
+// therefore the day's AMeDAS extremes (highest / lowest observed
+// so far) at the region's temperature point, rendered in light
+// orange. Before 17:00 the forecast values stand as they are.
+//
+// Station resolution goes through the AMeDAS station table
+// (amedastable.json): the entry whose kjName equals the region's
+// temperature point name and which actually observes temperature
+// (elems[0] == '1'). Observations come in 3-hour blocks
+// ({code}/{yyyymmdd}_{HH}.json, HH = 00/03/.../21); each record's
+// "temp" is [value, qualityFlag]. The day's extremes are computed
+// from those temp values only — the per-record maxTemp/minTemp
+// fields are NOT used (early-morning records carry the previous
+// day's extremes there). Records whose quality flag is neither 0
+// (normal) nor 1 (near-normal) are skipped.
+// ---------------------------------------------------------------------
+
+/** True from 17:00 local time on: today's column shows AMeDAS
+ *  actuals instead of forecast temperatures. */
+fun useAmedasActuals(now: LocalDateTime): Boolean = now.hour >= 17
+
+/** Finds the AMeDAS station code for a temperature point name in
+ *  the station table body, or null. Only stations observing
+ *  temperature (elems[0] == '1') qualify. */
+fun parseAmedasStationCode(tableBody: String, pointName: String): String? {
+    if (pointName.isEmpty()) return null
+    val root = JSONObject(tableBody)
+    val keys = root.keys()
+    while (keys.hasNext()) {
+        val code = keys.next()
+        val entry = root.optJSONObject(code) ?: continue
+        if (entry.optString("kjName") != pointName) continue
+        val elems = entry.optString("elems")
+        if (elems.isNotEmpty() && elems[0] == '1') return code
+    }
+    return null
+}
+
+/**
+ * The day's temperature extremes (max to min, rounded °C) across
+ * the given AMeDAS point-block bodies, or null when no usable
+ * temperature record exists in any of them. Each body is the
+ * 3-hour block JSON: an object keyed by observation timestamp,
+ * whose records carry "temp": [value, qualityFlag].
+ */
+fun parseAmedasDayExtremes(blockBodies: List<String>): Pair<Int, Int>? {
+    var max = Double.NEGATIVE_INFINITY
+    var min = Double.POSITIVE_INFINITY
+    var found = false
+    for (body in blockBodies) {
+        val root = try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            continue
+        }
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val record = root.optJSONObject(keys.next()) ?: continue
+            val temp = record.optJSONArray("temp") ?: continue
+            if (temp.length() < 2) continue
+            val flag = temp.optInt(1, -1)
+            if (flag != 0 && flag != 1) continue
+            val value = temp.optDouble(0, Double.NaN)
+            if (value.isNaN()) continue
+            found = true
+            if (value > max) max = value
+            if (value < min) min = value
+        }
+    }
+    if (!found) return null
+    return Math.round(max).toInt() to Math.round(min).toInt()
 }

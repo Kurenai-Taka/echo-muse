@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.media.AudioRecord
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
@@ -42,6 +43,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
 import jp.nuits.echomuse.board.ActiveWarnings
 import jp.nuits.echomuse.board.AreaMaster
@@ -51,8 +54,18 @@ import jp.nuits.echomuse.board.BoardSnapshot
 import jp.nuits.echomuse.board.BoardUrls
 import jp.nuits.echomuse.board.CalEvent
 import jp.nuits.echomuse.board.CalendarFetchStatus
+import jp.nuits.echomuse.board.ChatDestination
+import jp.nuits.echomuse.board.CropAnchor
+import jp.nuits.echomuse.board.DestinationPolicy
+import jp.nuits.echomuse.board.DetectionLogPolicy
+import jp.nuits.echomuse.board.FalseAcceptPolicy
 import jp.nuits.echomuse.board.IcsFeedPolicy
 import jp.nuits.echomuse.board.IcsUrlsValidation
+import jp.nuits.echomuse.board.SlideAddResult
+import jp.nuits.echomuse.board.SlideEntry
+import jp.nuits.echomuse.board.SlideTransition
+import jp.nuits.echomuse.board.SlideshowManifest
+import jp.nuits.echomuse.board.SlideshowPolicy
 import jp.nuits.echomuse.board.checkIcsUrl
 import jp.nuits.echomuse.board.isPublicInetAddress
 import jp.nuits.echomuse.board.validateCalendarUrlsText
@@ -62,6 +75,8 @@ import jp.nuits.echomuse.board.boardHttpGet
 import jp.nuits.echomuse.board.buildPrecipText
 import jp.nuits.echomuse.board.infoIntervalMs
 import jp.nuits.echomuse.board.parseActiveWarnings
+import jp.nuits.echomuse.board.parseAmedasDayExtremes
+import jp.nuits.echomuse.board.parseAmedasStationCode
 import jp.nuits.echomuse.board.parseCurrentTemp
 import jp.nuits.echomuse.board.parseIcsEvents
 import jp.nuits.echomuse.board.parseAreaMaster
@@ -70,46 +85,59 @@ import jp.nuits.echomuse.board.parseGeocode
 import jp.nuits.echomuse.board.parseTempPoint
 import jp.nuits.echomuse.board.parseWarningCityCodes
 import jp.nuits.echomuse.board.parseWeeklyForecast
-import jp.nuits.echomuse.audio.AndroidPcm24kTrack
+import jp.nuits.echomuse.board.useAmedasActuals
+import jp.nuits.echomuse.BuildConfig
 import jp.nuits.echomuse.audio.EarconPlayer
-import jp.nuits.echomuse.ble.AndroidBlePairingServer
-import jp.nuits.echomuse.protocol.AuthRejectionGate
-import jp.nuits.echomuse.protocol.AvatarAssets
-import jp.nuits.echomuse.protocol.AvatarSync
-import jp.nuits.echomuse.protocol.CallSilenceTimer
-import jp.nuits.echomuse.protocol.DeviceDescription
-import jp.nuits.echomuse.protocol.GadgetIdentity
-import jp.nuits.echomuse.protocol.GadgetStateStore
-import jp.nuits.echomuse.protocol.LinkOutcome
-import jp.nuits.echomuse.protocol.LinkSession
-import jp.nuits.echomuse.protocol.WakeGate
-import jp.nuits.echomuse.protocol.RotationGate
-import jp.nuits.echomuse.protocol.MuseApi
-import jp.nuits.echomuse.protocol.MuseVmEntry
-import jp.nuits.echomuse.protocol.NoiseHeader
-import jp.nuits.echomuse.protocol.RealtimeVoiceCall
-import jp.nuits.echomuse.protocol.SavedPairing
-import jp.nuits.echomuse.protocol.ServerHosts
-import jp.nuits.echomuse.protocol.VoiceCallEvent
-import jp.nuits.echomuse.protocol.VoicePcmSource
-import jp.nuits.echomuse.rtc.RealtimeVideoCall
-import jp.nuits.echomuse.rtc.VideoCallEvent
-import jp.nuits.echomuse.video.AndroidH264SurfaceDecoder
+import jp.nuits.muse.audio.AndroidPcm24kTrack
+import jp.nuits.muse.audio.AndroidSoundPlayer
+import jp.nuits.muse.audio.SoundPlayer
+import jp.nuits.muse.audio.soundPlayCommand
+import jp.nuits.muse.ble.AndroidBlePairingServer
+import jp.nuits.muse.protocol.AuthRejectionGate
+import jp.nuits.muse.protocol.AvatarAssets
+import jp.nuits.muse.protocol.AvatarSync
+import jp.nuits.muse.protocol.CallSilenceTimer
+import jp.nuits.muse.protocol.Command
+import jp.nuits.muse.protocol.CommandFailure
+import jp.nuits.muse.protocol.DeviceDescription
+import jp.nuits.muse.protocol.GadgetIdentity
+import jp.nuits.muse.protocol.GadgetStateStore
+import jp.nuits.muse.protocol.JsonType
+import jp.nuits.muse.protocol.LinkOutcome
+import jp.nuits.muse.protocol.LinkSession
+import jp.nuits.muse.protocol.MuseApi
+import jp.nuits.muse.protocol.MuseVmEntry
+import jp.nuits.muse.protocol.NoiseHeader
+import jp.nuits.muse.protocol.Parameter
+import jp.nuits.muse.protocol.RealtimeVoiceCall
+import jp.nuits.muse.protocol.SavedPairing
+import jp.nuits.muse.protocol.ServerHosts
+import jp.nuits.muse.protocol.VoiceCallEvent
+import jp.nuits.muse.protocol.VoicePcmSource
+import jp.nuits.muse.rtc.RealtimeVideoCall
+import jp.nuits.muse.rtc.VideoCallEvent
+import jp.nuits.muse.video.AndroidH264SurfaceDecoder
 import jp.nuits.echomuse.ui.MainActivity
-import jp.nuits.echomuse.wakeword.PreRollFrameBuffer
-import jp.nuits.echomuse.wakeword.WakeSensitivity
+import jp.nuits.muse.wakeword.PreRollFrameBuffer
+import jp.nuits.muse.wakeword.WakeSensitivity
+import jp.nuits.echomuse.web.DestinationView
+import jp.nuits.echomuse.web.SlideshowView
 import jp.nuits.echomuse.web.WebSetupCore
 import jp.nuits.echomuse.web.WebSetupPolicy
 import jp.nuits.echomuse.web.WebSetupServer
 import jp.nuits.echomuse.web.WebSetupSession
 import jp.nuits.echomuse.web.pickLanIpv4
-import jp.nuits.echomuse.wakeword.WakeWordDetector
+import jp.nuits.muse.wakeword.WakeWordDetector
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
+import java.util.UUID
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 enum class ScreenStage {
@@ -173,6 +201,25 @@ data class EchoMuseUiState(
     val boardAreaOptions: List<RegionOption> = emptyList(),
     val boardCityOptions: List<RegionOption> = emptyList(),
     val board: BoardSnapshot = BoardSnapshot(),
+    /** Destination chat for voice calls: the label to show on
+     *  the standby screen (メイン while unset — the main chat,
+     *  as always). The chat ID itself never enters the UI state;
+     *  it stays in the runtime's preferences only, exactly like
+     *  the ICS addresses. */
+    val destLabel: String = DestinationPolicy.MAIN_LABEL,
+    /** How many destination entries are saved (settings row). */
+    val destEntryCount: Int = 0,
+    /** Standby background slideshow: stored photo count. Zero
+     *  means no background photos — the standby looks exactly
+     *  as it did before the feature. */
+    val slideshowCount: Int = 0,
+    /** Bumped on every slideshow change so the UI reloads. */
+    val slideshowVersion: Int = 0,
+    /** Index of the pinned slideshow photo, or -1 while the
+     *  show rotates (or no photos are stored). */
+    val slideshowPinnedIndex: Int = -1,
+    /** Transition pattern between slideshow photos. */
+    val slideshowTransition: SlideTransition = SlideTransition.CROSSFADE,
     /** True when at least one calendar ICS address is configured. */
     val calendarIcsSet: Boolean = false,
     /** Events parsed from the configured ICS feeds (display window:
@@ -203,11 +250,26 @@ data class EchoMuseUiState(
     val webSetupActive: Boolean = false,
     val webSetupPin: String = "",
     val webSetupUrl: String = "",
+    /** The detection-log download URL for the running web
+     *  setup session, carrying the session's one-purpose
+     *  download token. The settings screen shows it as a QR
+     *  code only — the URL itself (and its token) is never
+     *  printed as text or logged. Empty while no session. */
+    val webSetupLogUrl: String = "",
     val webSetupRemainingSec: Int = 0,
     /** Last web setup outcome for the settings row / setup screen
      *  (保存されました etc.); empty while nothing has happened. */
     val webSetupStatusText: String = "",
+    /** The 音声/映像 setting: the call path for the main chat.
+     *  A call with a destination side chat selected ignores it
+     *  and always takes the video path (see callUsesVideo). */
     val videoCallEnabled: Boolean = false,
+    /** The transport the current call actually uses, decided
+     *  once at call start by DestinationPolicy.useVideoCall and
+     *  reset when the call ends. The call screen renders from
+     *  this, not from the setting, so a destination call in
+     *  "audio" setting still shows as a video call. */
+    val callUsesVideo: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
     val liveVideoActive: Boolean = false,
     val liveVideoWidth: Int = 0,
@@ -242,14 +304,63 @@ object EchoMuseRuntime {
 
     private var appContext: Context? = null
     private var store: GadgetStateStore? = null
+    private var storeDir: File? = null
+    private val soundPlayerLock = Any()
+    private var soundPlayer: SoundPlayer? = null
+    internal var soundPlayerFactory: () -> SoundPlayer = ::AndroidSoundPlayer
     private var bleServer: AndroidBlePairingServer? = null
     private var pairingCountdownJob: Job? = null
     private var webSetupServer: WebSetupServer? = null
     private var webSetupCountdownJob: Job? = null
+
+    /** AMeDAS actuals (today's column after 17:00): the resolved
+     *  station for the region's temperature point, the last try
+     *  time (10-minute throttle), and the finished 3-hour blocks
+     *  of the current day, cached in memory. */
+    private var amedasStationCode: String? = null
+    private var amedasStationPointName: String = ""
+    @Volatile
+    private var amedasLastTryMs: Long = 0L
+    private val amedasBlockCache = HashMap<String, String>()
+    private var amedasBlockCacheDate: LocalDate? = null
+    private val nextControlSessionSeq = AtomicLong(0L)
     private data class OwnedControlSession(
         val ownerKey: String,
         val session: LinkSession,
+        val seq: Long,
     )
+
+    private fun GadgetStateStore.matchesPairing(pairingId: String): Boolean =
+        loadPairing()?.pairingId == pairingId
+
+    private fun obtainSoundPlayer(): SoundPlayer = synchronized(soundPlayerLock) {
+        val current = soundPlayer
+        if (current != null && current.state != SoundPlayer.State.CLOSED) {
+            current
+        } else {
+            soundPlayerFactory().also { soundPlayer = it }
+        }
+    }
+
+    internal val runtimeSoundPlayer: SoundPlayer = object : SoundPlayer {
+        override val state: SoundPlayer.State
+            get() = synchronized(soundPlayerLock) {
+                soundPlayer?.state?.takeIf { it != SoundPlayer.State.CLOSED } ?: SoundPlayer.State.IDLE
+            }
+
+        override suspend fun play(mp3: ByteArray, limitMs: Int): Int =
+            obtainSoundPlayer().play(mp3, limitMs)
+    }
+
+    internal fun closeSoundPlayer() {
+        val current = synchronized(soundPlayerLock) {
+            soundPlayer.also { soundPlayer = null }
+        }
+        try {
+            (current as? Closeable)?.close()
+        } catch (_: Exception) {
+        }
+    }
 
     private var linkLoopJob: Job? = null
     private var linkStopDeferred: CompletableDeferred<Unit>? = null
@@ -288,6 +399,24 @@ object EchoMuseRuntime {
     private var activeCallOwnerKey: String = ""
     private var activeCallJob: Job? = null
     private var activeCallTrack: AndroidPcm24kTrack? = null
+
+    // ---- Detection event log (see DetectionLogPolicy) ----
+    // The wall-clock start of the call the log is waiting to
+    // see end, and the false-accept probe of a wake-started
+    // call. Both are in-memory only: a call that spans a
+    // process death simply never gets its CALL_END line.
+    private val detectionLogLock = Any()
+    @Volatile
+    private var callLogStartMs: Long = 0L
+    /** Set by the false-accept watchdog just before it hangs
+     *  up, so the CALL_END line can carry the call's loudest
+     *  mic input. Consumed (and cleared) by recordCallEnd. */
+    @Volatile
+    private var callEndMaxRms: Int? = null
+    @Volatile
+    private var falseAcceptProbe: FalseAcceptPolicy.Probe? = null
+    @Volatile
+    private var falseAcceptProbeGen: Long = 0L
 
     private data class PendingEndCall(
         val ownerKey: String,
@@ -369,19 +498,37 @@ object EchoMuseRuntime {
 A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x480 touchscreen, dual-microphone array, speaker, and local Hey Muse wake-word detection.
 
 - Supports hands-free realtime voice conversations and live captions on screen.
-- Supports `device.health` to inspect uptime, memory, Wi-Fi and wake-word status.
-- Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen."""
+- Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
+- Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
+- Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds)."""
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
+        var firstInit = false
         synchronized(this) {
             if (appContext == null) {
                 appContext = ctx
-                store = GadgetStateStore(File(ctx.filesDir, "musegadget"))
+                val dir = File(ctx.filesDir, "musegadget")
+                storeDir = dir
+                store = GadgetStateStore(dir)
+                firstInit = true
             }
         }
         refreshStateFromDisk()
         loadPersistedPrefs()
+        if (firstInit) {
+            // Detection log marker: one line per process
+            // start, so the log visibly stays alive even in a
+            // stretch with no detections at all. Written after
+            // the prefs load so it carries the restored
+            // sensitivity.
+            appendDetectionLog(
+                DetectionLogPolicy.serviceStartLine(
+                    System.currentTimeMillis(),
+                    wakeSensitivityLabel(),
+                ),
+            )
+        }
         ensureBackgroundLoops()
     }
 
@@ -405,7 +552,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     private const val KEY_BOARD_LON = "board_lon"
     private const val KEY_BOARD_GEO_CITY = "board_geo_city"
     private const val KEY_CALENDAR_ICS_URLS = "calendar_ics_urls"
+    private const val KEY_DESTINATION = "destination_chats"
+    private const val KEY_SLIDESHOW_MANIFEST = "slideshow_manifest"
+    private const val KEY_SLIDESHOW_TRANSITION = "slideshow_transition"
     private const val AREA_MASTER_FILE = "jma_area_master.json"
+    private const val AMEDAS_TABLE_FILE = "jma_amedas_table.json"
+    private const val SLIDESHOW_DIR = "standby_photos"
+    private const val DETECTION_LOG_FILE = "detection_log.txt"
     private val SESSION_LIMIT_CHOICES_SEC = listOf(300, 600, 900, 1800, 3600)
 
     private fun prefs() = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -446,6 +599,27 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             it.copy(sessionLimitSec = limit, wakeSensitivity = sensitivity, kioskEnabled = kiosk, wakeDiagLogEnabled = diagLog, boardEnabled = board, boardRegion = region, calendarIcsSet = calendarSet,
                 calendarFetchStatus = if (calendarSet) CalendarFetchStatus.PENDING else CalendarFetchStatus.NOT_CONFIGURED)
         }
+        // Destination chats + background slideshow. Only counts
+        // and the selected label reach the state; IDs stay in the
+        // preferences, photo contents stay in their files.
+        val (destEntries, destSelectedId) = DestinationPolicy.parse(p.getString(KEY_DESTINATION, null))
+        val destSelected = destEntries.firstOrNull { it.id == destSelectedId }
+        val manifest = loadSlideshowManifest()
+        val transition = SlideTransition.parse(p.getString(KEY_SLIDESHOW_TRANSITION, null))
+        _state.update {
+            it.copy(
+                destLabel = DestinationPolicy.displayLabel(destSelected),
+                destEntryCount = destEntries.size,
+                slideshowCount = manifest.entries.size,
+                slideshowPinnedIndex = manifest.pinnedIndex(),
+                slideshowTransition = transition,
+            )
+        }
+        diagLog(
+            "Diag: Destination entries=" + destEntries.size +
+                " selected=" + (destSelected != null) +
+                ", slideshow photos=" + manifest.entries.size,
+        )
         diagLog(
             "Diag: Board region loaded: " + (region?.let {
                 "pref=${it.prefCode}(${it.prefName}) area=${it.areaCode}(${it.areaName}) " +
@@ -499,7 +673,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         _state.update { it.copy(videoCallEnabled = !it.videoCallEnabled) }
     }
 
-    internal fun attachStoreForTest(testStore: GadgetStateStore?, initialState: EchoMuseUiState? = null) {
+    internal fun attachStoreForTest(
+        testStore: GadgetStateStore?,
+        testStoreDir: File? = null,
+        initialState: EchoMuseUiState? = null,
+    ) {
+        closeSoundPlayer()
         linkStopDeferred?.complete(Unit)
         linkLoopJob?.cancel()
         linkLoopJob = null
@@ -512,6 +691,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         avatarSyncOwnerKey = ""
         activeCallOwnerKey = ""
         store = testStore
+        storeDir = testStoreDir
         if (initialState != null) {
             _state.value = initialState
         }
@@ -524,20 +704,24 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         onBeforeAvatarReconcileForTest: (() -> Unit)? = null,
     ) {
         val st = store ?: return
-        val baseDir = st.dir
+        val baseDir = storeDir
         val ident = st.loadOrCreateIdentity()
         val token = try { st.loadSdkToken() } catch (_: Exception) { null }
         val initialPairing = st.loadPairing()
         onBeforeAvatarReconcileForTest?.invoke()
-        val (reconciledOwner, cachedAvatar) = AvatarSync.reconcileAndLoadCache(baseDir) {
-            st.loadPairing()?.ownerKey() ?: ""
+        val (reconciledOwner, cachedAvatar) = if (baseDir != null) {
+            AvatarSync.reconcileAndLoadCache(baseDir) {
+                st.loadPairing()?.pairingId ?: ""
+            }
+        } else {
+            (st.loadPairing()?.pairingId ?: "") to AvatarAssets()
         }
-        val pairing = if ((initialPairing?.ownerKey() ?: "") == reconciledOwner) {
+        val pairing = if ((initialPairing?.pairingId ?: "") == reconciledOwner) {
             initialPairing
         } else {
             st.loadPairing()
         }
-        val ownerKey = pairing?.ownerKey() ?: ""
+        val ownerKey = pairing?.pairingId ?: ""
         val effectiveCachedAvatar = if (cachedAvatar.ownerKey == ownerKey) cachedAvatar else AvatarAssets()
         val hasMic = appContext?.let {
             it.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
@@ -551,7 +735,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         onDuringDiskLoadForTest?.invoke()
 
         _state.update { prev ->
-            if ((st.loadPairing()?.ownerKey() ?: "") != ownerKey) {
+            if ((st.loadPairing()?.pairingId ?: "") != ownerKey) {
                 return@update prev
             }
             val sameOwner = ownerKey.isNotEmpty() && prev.pairedOwnerKey == ownerKey
@@ -709,6 +893,280 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         return true
     }
 
+    // ---- Destination side chat ----
+    //
+    // Voice calls normally land in the main chat. The user can
+    // instead point them at one specific side chat: its ID is
+    // stored only in the on-device preferences (the same
+    // treatment as the ICS addresses — never in code, logs, or
+    // this repository), together with a display label the user
+    // picks, and the standby screen shows that label. The ID is
+    // handed to the SDK at call start as RealtimeVideoCall's
+    // threadId; because the v0.1.0 audio call cannot carry one,
+    // a call with a destination selected always takes the video
+    // path (DestinationPolicy.useVideoCall). Unset selection =
+    // the main chat, whose calls follow the 音声/映像 setting.
+
+    private fun loadDestination(): Pair<List<ChatDestination>, String?> =
+        DestinationPolicy.parse(prefs()?.getString(KEY_DESTINATION, null))
+
+    /** The currently selected destination, or null for the main
+     *  chat. Runtime-internal: the ID must not leak into the UI
+     *  state, pages other than the authenticated editor, or logs. */
+    internal fun selectedDestination(): ChatDestination? {
+        val (entries, selectedId) = loadDestination()
+        return entries.firstOrNull { it.id == selectedId }
+    }
+
+    /** Saved destination entries (settings dialog / web editor). */
+    fun destinationEntries(): List<ChatDestination> = loadDestination().first
+
+    /** The selected destination's ID for the settings dialog's
+     *  editor (empty while unset). */
+    fun destinationIdText(): String = selectedDestination()?.id ?: ""
+
+    /** The selected destination's label (empty while unset). */
+    fun destinationLabelText(): String = selectedDestination()?.label ?: ""
+
+    private fun persistDestination(entries: List<ChatDestination>, selectedId: String?) {
+        prefs()?.edit()
+            ?.putString(KEY_DESTINATION, DestinationPolicy.serialize(entries, selectedId))
+            ?.apply()
+        val selected = entries.firstOrNull { it.id == selectedId }
+        _state.update {
+            it.copy(
+                destLabel = DestinationPolicy.displayLabel(selected),
+                destEntryCount = entries.size,
+            )
+        }
+    }
+
+    /**
+     * Saves (or updates) a destination entry and selects it.
+     * Both the ID and the label go through DestinationPolicy;
+     * an invalid pair is rejected as a whole and nothing is
+     * stored. Every surface (settings dialog, web page, adb)
+     * funnels through here.
+     */
+    fun setDestination(rawId: String, rawLabel: String): Boolean {
+        val id = DestinationPolicy.validateId(rawId) ?: return false
+        val label = DestinationPolicy.cleanLabel(rawLabel) ?: return false
+        val (entries, _) = loadDestination()
+        val next = entries.filter { it.id != id } + ChatDestination(id, label)
+        persistDestination(next, id)
+        diagLog("Diag: Destination saved (entries=" + next.size + ")")
+        return true
+    }
+
+    /** Creates a destination with a fresh app-generated ID and
+     *  the fixed generated label (see DestinationPolicy), and
+     *  selects it. Backs the settings row's create button: no
+     *  name input on the device — the chat itself is named
+     *  later in the Muse app. */
+    fun generateDestinationWithFixedLabel(): Boolean =
+        generateDestination(DestinationPolicy.nextGeneratedLabel(loadDestination().first))
+
+    /** Creates a destination with a fresh app-generated ID (for
+     *  a brand-new reception chat) and selects it. */
+    fun generateDestination(rawLabel: String): Boolean {
+        val label = DestinationPolicy.cleanLabel(rawLabel) ?: return false
+        val (entries, _) = loadDestination()
+        val entry = ChatDestination(DestinationPolicy.newId(), label)
+        persistDestination(entries + entry, entry.id)
+        diagLog("Diag: Destination generated (entries=" + (entries.size + 1) + ")")
+        return true
+    }
+
+    /** Selects a saved entry by ID; null selects the main chat.
+     *  An ID that is not saved is ignored. */
+    fun selectDestination(id: String?) {
+        val (entries, _) = loadDestination()
+        val next = id?.takeIf { sel -> entries.any { it.id == sel } }
+        persistDestination(entries, next)
+    }
+
+    /** Back to the main chat; the saved entries are kept. */
+    fun clearDestination() = selectDestination(null)
+
+    /** Cycles the selection: main → each saved entry in order →
+     *  main. Used by the settings row's switch button. */
+    fun cycleDestination() {
+        val (entries, selectedId) = loadDestination()
+        if (entries.isEmpty()) return
+        val idx = entries.indexOfFirst { it.id == selectedId }
+        val next = when {
+            idx < 0 -> entries.first().id
+            idx == entries.lastIndex -> null
+            else -> entries[idx + 1].id
+        }
+        persistDestination(entries, next)
+    }
+
+    // ---- Standby background slideshow ----
+    //
+    // Photos uploaded through the web setup page, cropped to the
+    // screen aspect and re-encoded at intake (the originals are
+    // never kept), stored only under the app's private files.
+    // Nothing about a photo — content, uploaded file name — is
+    // logged; the diagnostics below carry counts only.
+
+    private fun slideshowDir(): File? =
+        appContext?.let { File(it.filesDir, SLIDESHOW_DIR) }
+
+    /** The stored manifest, reconciled with the files actually
+     *  on disk (an entry whose file vanished is dropped, and a
+     *  pin pointing at it is cleared). */
+    private fun loadSlideshowManifest(): SlideshowManifest {
+        val raw = SlideshowManifest.parse(prefs()?.getString(KEY_SLIDESHOW_MANIFEST, null))
+        val dir = slideshowDir() ?: return raw
+        val existing = raw.entries.filter { File(dir, it.file).isFile }
+        val pinConsistent = raw.pinnedFile == null || raw.pinnedIndex() >= 0
+        if (existing.size == raw.entries.size && pinConsistent) return raw
+        return SlideshowManifest(
+            existing,
+            raw.pinnedFile?.takeIf { name -> existing.any { it.file == name } },
+        )
+    }
+
+    private fun persistSlideshow(manifest: SlideshowManifest) {
+        prefs()?.edit()
+            ?.putString(KEY_SLIDESHOW_MANIFEST, manifest.serialize())
+            ?.apply()
+        _state.update {
+            it.copy(
+                slideshowCount = manifest.entries.size,
+                slideshowVersion = it.slideshowVersion + 1,
+                slideshowPinnedIndex = manifest.pinnedIndex(),
+            )
+        }
+    }
+
+    /** Stored sizes of the slideshow photos, in order (the
+     *  settings dialogs label photos by number + size only). */
+    fun slideshowEntrySizes(): List<Long> =
+        loadSlideshowManifest().entries.map { it.bytes }
+
+    /** The stored photo file for the UI's bitmap decode. */
+    fun slideshowPhotoFile(index: Int): File? {
+        val entry = loadSlideshowManifest().entries.getOrNull(index) ?: return null
+        val file = slideshowDir()?.let { File(it, entry.file) } ?: return null
+        return file.takeIf { it.isFile }
+    }
+
+    /**
+     * Takes one uploaded photo into the slideshow: format sniff,
+     * bounds check, portrait refusal, cover-crop to the screen
+     * aspect at the chosen anchor, downscale to the stored edge,
+     * JPEG re-encode, then the count/total caps judged on the
+     * stored size. The outcome is a [SlideAddResult]; the photo's
+     * bytes and the uploader's file name are never logged.
+     */
+    fun addSlideshowPhoto(raw: ByteArray, anchor: CropAnchor): SlideAddResult {
+        if (SlideshowPolicy.sniffFormat(raw) == null) return SlideAddResult.BAD_FORMAT
+        val dir = slideshowDir() ?: return SlideAddResult.DECODE_FAILED
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+        val srcW = bounds.outWidth
+        val srcH = bounds.outHeight
+        if (srcW <= 0 || srcH <= 0) return SlideAddResult.DECODE_FAILED
+        if (srcW > SlideshowPolicy.MAX_SOURCE_EDGE_PX || srcH > SlideshowPolicy.MAX_SOURCE_EDGE_PX) {
+            return SlideAddResult.DECODE_FAILED
+        }
+        if (SlideshowPolicy.isPortrait(srcW, srcH)) return SlideAddResult.PORTRAIT
+        // Decode at a sample size that keeps the crop source at
+        // most about twice the stored edge (memory on the Echo
+        // is tight; the crop math runs on the decoded size).
+        var sample = 1
+        while (srcW / (sample * 2) >= SlideshowPolicy.MAX_EDGE_PX * 2 &&
+            srcH / (sample * 2) >= SlideshowPolicy.MAX_EDGE_PX * 2
+        ) {
+            sample *= 2
+        }
+        val decoded = BitmapFactory.decodeByteArray(
+            raw, 0, raw.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        ) ?: return SlideAddResult.DECODE_FAILED
+        return try {
+            val dm = appContext?.resources?.displayMetrics
+            val targetW = dm?.widthPixels?.takeIf { it > 0 } ?: decoded.width
+            val targetH = dm?.heightPixels?.takeIf { it > 0 } ?: decoded.height
+            val rect = SlideshowPolicy.coverCrop(decoded.width, decoded.height, targetW, targetH, anchor)
+            val cropped = Bitmap.createBitmap(decoded, rect.x, rect.y, rect.width, rect.height)
+            val (scaledW, scaledH) = SlideshowPolicy.scaledSize(cropped.width, cropped.height)
+            val scaled = if (scaledW != cropped.width || scaledH != cropped.height) {
+                Bitmap.createScaledBitmap(cropped, scaledW, scaledH, true)
+            } else {
+                cropped
+            }
+            val out = ByteArrayOutputStream()
+            if (!scaled.compress(Bitmap.CompressFormat.JPEG, SlideshowPolicy.JPEG_QUALITY, out)) {
+                return SlideAddResult.DECODE_FAILED
+            }
+            val encoded = out.toByteArray()
+            val manifest = loadSlideshowManifest()
+            if (manifest.entries.size >= SlideshowPolicy.MAX_PHOTOS) {
+                return SlideAddResult.TOO_MANY
+            }
+            if (!SlideshowPolicy.canAccept(manifest.entries.size, manifest.totalBytes, encoded.size)) {
+                return SlideAddResult.TOTAL_TOO_LARGE
+            }
+            dir.mkdirs()
+            val name = "p_" + UUID.randomUUID().toString().replace("-", "").take(16) + ".jpg"
+            File(dir, name).writeBytes(encoded)
+            persistSlideshow(
+                SlideshowManifest(manifest.entries + SlideEntry(name, encoded.size.toLong()), manifest.pinnedFile),
+            )
+            diagLog("Diag: Slideshow photo added (count=" + (manifest.entries.size + 1) + ")")
+            SlideAddResult.OK
+        } catch (e: Exception) {
+            Log.w(TAG, "Slideshow photo intake failed", e)
+            SlideAddResult.DECODE_FAILED
+        }
+    }
+
+    /** Deletes the photos at [indices] (invalid ones are
+     *  ignored). Deleting the pinned photo clears the pin (see
+     *  SlideshowManifest.without). */
+    fun deleteSlideshowPhotos(indices: List<Int>) {
+        val dir = slideshowDir() ?: return
+        val manifest = loadSlideshowManifest()
+        val files = indices.mapNotNull { manifest.entries.getOrNull(it)?.file }.toSet()
+        if (files.isEmpty()) return
+        for (name in files) {
+            try {
+                File(dir, name).delete()
+            } catch (_: Exception) {
+            }
+        }
+        val next = manifest.without(files)
+        persistSlideshow(next)
+        diagLog("Diag: Slideshow photos deleted (count=" + next.entries.size + ")")
+    }
+
+    /** Pins the photo at [index] (the show stops on it), or
+     *  unpins with null (the show resumes). */
+    fun setSlideshowPinned(index: Int?) {
+        val manifest = loadSlideshowManifest()
+        val file = index?.let { manifest.entries.getOrNull(it)?.file }
+        if (index != null && file == null) return
+        persistSlideshow(manifest.copy(pinnedFile = file))
+        diagLog("Diag: Slideshow pin -> " + (file != null))
+    }
+
+    /** Sets the slideshow transition pattern (settings row). */
+    fun setSlideshowTransition(transition: SlideTransition) {
+        prefs()?.edit()?.putString(KEY_SLIDESHOW_TRANSITION, transition.name)?.apply()
+        _state.update { it.copy(slideshowTransition = transition) }
+    }
+
+    /** Cycles the transition pattern through all choices,
+     *  including RANDOM. */
+    fun cycleSlideshowTransition() {
+        val all = SlideTransition.entries
+        val next = all[(all.indexOf(_state.value.slideshowTransition) + 1) % all.size]
+        setSlideshowTransition(next)
+    }
+
     private fun launchCalendarRefresh() {
         calendarRefreshJob?.cancel()
         calendarRefreshJob = scope.launch {
@@ -742,6 +1200,27 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             nowMs = { System.currentTimeMillis() },
             currentUrlsText = { calendarIcsUrlsText() },
             saveUrls = { raw -> setCalendarIcsUrls(raw) },
+            currentDestination = {
+                val entries = destinationEntries()
+                DestinationView(
+                    selectedLabel = selectedDestination()?.label,
+                    entries = entries.map { it.id to it.label },
+                )
+            },
+            saveDestination = { id, label -> setDestination(id, label) },
+            generateDestination = { label -> generateDestination(label) },
+            clearDestination = { clearDestination() },
+            slideshowInfo = {
+                val manifest = loadSlideshowManifest()
+                SlideshowView(
+                    sizesBytes = manifest.entries.map { it.bytes },
+                    pinnedIndex = manifest.pinnedIndex(),
+                )
+            },
+            addPhoto = { bytes, anchor -> addSlideshowPhoto(bytes, anchor) },
+            deletePhotos = { indices -> deleteSlideshowPhotos(indices) },
+            pinPhoto = { index -> setSlideshowPinned(index) },
+            detectionLogText = { detectionLogText() },
         )
         val server = WebSetupServer(core) { reason -> onWebSetupClosed(reason) }
         webSetupServer = server
@@ -750,6 +1229,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 webSetupActive = true,
                 webSetupPin = session.pin,
                 webSetupUrl = url,
+                webSetupLogUrl = url + "detection-log?t=" + session.downloadToken,
                 webSetupRemainingSec = (WebSetupPolicy.SESSION_MS / 1000L).toInt(),
                 webSetupStatusText = "受付中",
             )
@@ -757,15 +1237,21 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         server.start()
         webSetupCountdownJob?.cancel()
         webSetupCountdownJob = scope.launch {
-            var rem = (WebSetupPolicy.SESSION_MS / 1000L).toInt()
-            while (rem > 0 && isActive && _state.value.webSetupActive) {
+            // Remaining time is recomputed from the session's
+            // effective expiry every second, so the photo-work
+            // extension (5 -> 10 minutes) shows up on the device
+            // screen as soon as it applies.
+            while (isActive && _state.value.webSetupActive) {
                 delay(1000L)
-                rem -= 1
+                val rem = ((core.expiresAtMs - System.currentTimeMillis()) / 1000L).toInt()
+                if (rem <= 0) {
+                    stopWebSetup()
+                    break
+                }
                 _state.update { s ->
                     if (s.webSetupActive) s.copy(webSetupRemainingSec = rem) else s
                 }
             }
-            if (rem <= 0 && _state.value.webSetupActive) stopWebSetup()
         }
         diagLog("Diag: WebSetup started (port " + WebSetupPolicy.PORT + ")")
     }
@@ -1146,14 +1632,97 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         )
     }
 
-    // Diagnostic logging helper (settings toggle: 診断ログ). Event/transition
-    // points only; unconditional error logs do not go through here.
+    // Diagnostic logging helper. Event/transition points only;
+    // unconditional error logs do not go through here. (The
+    // persisted wakeDiagLogEnabled flag still gates it; the
+    // settings toggle that used to flip it was replaced by the
+    // detection log viewer, and the flag defaults to on.)
     fun diagLog(message: String) {
         if (!_state.value.wakeDiagLogEnabled) return
         try {
             Log.i(TAG, message)
         } catch (_: Exception) {
         }
+    }
+
+    // ---- Detection event log ----
+    // Always-on ring recording of wake-word detections and
+    // call starts/ends into a small file (see
+    // DetectionLogPolicy for the format and the cap). This is
+    // the persistent counterpart of the logcat Diag output
+    // above: logcat rotates within minutes, this file is what
+    // the settings viewer and the web download serve.
+
+    private fun detectionLogFile(): File? =
+        appContext?.let { File(it.filesDir, DETECTION_LOG_FILE) }
+
+    private fun wakeSensitivityLabel(): String = when (_state.value.wakeSensitivity) {
+        WakeSensitivity.LOW -> "低"
+        WakeSensitivity.HIGH -> "高"
+        else -> "標準"
+    }
+
+    /** Appends one line to the detection log (with the cap
+     *  trim). Event-rate only — a few lines per call — and
+     *  fully guarded: a logging failure must never disturb
+     *  detection or a call. */
+    private fun appendDetectionLog(line: String) {
+        try {
+            synchronized(detectionLogLock) {
+                val file = detectionLogFile() ?: return
+                val current = if (file.isFile) file.readText() else ""
+                file.writeText(DetectionLogPolicy.appended(current, line))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    /** The whole detection log, oldest first ("" while
+     *  nothing has been recorded yet). */
+    fun detectionLogText(): String = try {
+        synchronized(detectionLogLock) {
+            val file = detectionLogFile()
+            if (file != null && file.isFile) file.readText() else ""
+        }
+    } catch (_: Exception) {
+        ""
+    }
+
+    fun detectionLogSizeBytes(): Long = try {
+        detectionLogFile()?.takeIf { it.isFile }?.length() ?: 0L
+    } catch (_: Exception) {
+        0L
+    }
+
+    private fun recordCallStart(source: String, callVideo: Boolean) {
+        callLogStartMs = System.currentTimeMillis()
+        appendDetectionLog(
+            DetectionLogPolicy.callStartLine(
+                callLogStartMs,
+                source,
+                if (callVideo) "video" else "audio",
+                wakeSensitivityLabel(),
+            ),
+        )
+    }
+
+    /** Writes the CALL_END line for the call [recordCallStart]
+     *  opened, if any. [maxRms] is passed only by the
+     *  false-accept watchdog, whose end line carries the
+     *  loudest input the call ever saw. */
+    private fun recordCallEnd(reason: String, maxRms: Int? = null) {
+        val startMs = callLogStartMs
+        if (startMs <= 0L) return
+        callLogStartMs = 0L
+        val nowMs = System.currentTimeMillis()
+        appendDetectionLog(
+            DetectionLogPolicy.callEndLine(
+                nowMs,
+                reason,
+                ((nowMs - startMs) / 1000L).coerceAtLeast(0L),
+                maxRms,
+            ),
+        )
     }
 
     fun toggleNightDim() {
@@ -1175,7 +1744,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 handleProvisionCommitted()
             },
             onPairedSuccess = { saved ->
-                handlePairingCompleted(expectedOwnerKey = saved.ownerKey())
+                handlePairingCompleted(expectedOwnerKey = saved.pairingId)
             },
             onClosed = ::handleBleServerClosed,
         )
@@ -1230,7 +1799,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     private fun prunePendingEndCallsLocked(now: Long = SystemClock.elapsedRealtime()): String {
         val st = store
         if (st != null) {
-            val liveOwner = st.loadPairing()?.ownerKey() ?: ""
+            val liveOwner = st.loadPairing()?.pairingId ?: ""
             if (liveOwner.isEmpty()) {
                 pendingEndCalls.clear()
             } else {
@@ -1251,6 +1820,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
 
     private fun evictStaleOwnerResources(newOwnerKey: String) {
+        if (newOwnerKey.isEmpty() || (activeLinkOwnerKey.isNotEmpty() && activeLinkOwnerKey != newOwnerKey)) {
+            closeSoundPlayer()
+        }
         if (newOwnerKey.isEmpty() || (avatarSyncOwnerKey.isNotEmpty() && avatarSyncOwnerKey != newOwnerKey)) {
             avatarSyncJob?.cancel()
             avatarSyncJob = null
@@ -1268,7 +1840,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 pendingEndCalls.removeIf { it.ownerKey != newOwnerKey }
             }
         }
-        val liveOwner = store?.loadPairing()?.ownerKey() ?: newOwnerKey
+        val liveOwner = store?.loadPairing()?.pairingId ?: newOwnerKey
         val cachedOwner = cachedVmTarget?.ownerKey
         val prewarmOwner = synchronized(prewarmLock) { prewarmedVoiceLink?.target?.ownerKey }
         if (liveOwner.isEmpty() ||
@@ -1289,14 +1861,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     internal fun handleProvisionCommitted() {
-        val ownerKey = store?.loadPairing()?.ownerKey() ?: return
+        val ownerKey = store?.loadPairing()?.pairingId ?: return
         evictStaleOwnerResources(ownerKey)
         activeControlLink.updateAndGet { cur ->
-            val liveOwner = store?.loadPairing()?.ownerKey() ?: ""
+            val liveOwner = store?.loadPairing()?.pairingId ?: ""
             if (liveOwner.isNotEmpty() && cur?.ownerKey == liveOwner && cur.session.isReadyAndOpen) cur else null
         }
         refreshStateFromDisk()
-        if (store?.pairingMatchesOwner(ownerKey) != true) return
+        if (store?.matchesPairing(ownerKey) != true) return
         val alreadyConnected = hasLiveControlSession(ownerKey)
         if (!alreadyConnected && (activeLinkOwnerKey != ownerKey || linkLoopJob?.isActive != true)) {
             restartLinkLoop(forOwnerKey = ownerKey, clearVmCache = cachedVmTarget?.ownerKey != ownerKey)
@@ -1309,17 +1881,17 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     ) {
         val st = store
         val current = st?.loadPairing() ?: return
-        val ownerKey = current.ownerKey()
+        val ownerKey = current.pairingId
         if (ownerKey.isEmpty() || (expectedOwnerKey != null && expectedOwnerKey != ownerKey)) return
         evictStaleOwnerResources(ownerKey)
         activeControlLink.updateAndGet { cur ->
-            val liveOwner = st.loadPairing()?.ownerKey() ?: ""
+            val liveOwner = st.loadPairing()?.pairingId ?: ""
             if (liveOwner.isNotEmpty() && cur?.ownerKey == liveOwner && cur.session.isReadyAndOpen) cur else null
         }
         refreshStateFromDiskInternal(onDuringDiskLoadForTest)
-        if (!st.pairingMatchesOwner(ownerKey)) return
+        if (!st.matchesPairing(ownerKey)) return
         _state.update { prev ->
-            if (!prev.isPaired || prev.pairedOwnerKey != ownerKey || !st.pairingMatchesOwner(ownerKey)) {
+            if (!prev.isPaired || prev.pairedOwnerKey != ownerKey || !st.matchesPairing(ownerKey)) {
                 prev
             } else {
                 prev.copy(
@@ -1331,7 +1903,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 )
             }
         }
-        if (!st.pairingMatchesOwner(ownerKey)) return
+        if (!st.matchesPairing(ownerKey)) return
         val alreadyConnected = hasLiveControlSession(ownerKey)
         if (!alreadyConnected && (activeLinkOwnerKey != ownerKey || linkLoopJob?.isActive != true)) {
             restartLinkLoop(forOwnerKey = ownerKey, clearVmCache = cachedVmTarget?.ownerKey != ownerKey)
@@ -1341,6 +1913,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     fun unpairDevice() {
         hangupCall("unpair")
         stopBlePairing()
+        closeSoundPlayer()
         activeControlLink.set(null)
         activeLinkOwnerKey = ""
         linkStopDeferred?.complete(Unit)
@@ -1351,12 +1924,15 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         avatarSyncOwnerKey = ""
         val st = store
         st?.unpair()
+        val baseDir = storeDir ?: appContext?.let { File(it.filesDir, "musegadget") }
         if (st != null) {
             synchronized(pendingEndCallsLock) { prunePendingEndCallsLocked() }
-            AvatarSync.reconcileAndLoadCache(st.dir) { st.loadPairing()?.ownerKey() ?: "" }
+            if (baseDir != null) {
+                AvatarSync.reconcileAndLoadCache(baseDir) { st.loadPairing()?.pairingId ?: "" }
+            }
         } else {
             clearPendingEndCalls()
-            appContext?.let { AvatarSync.clearCache(File(it.filesDir, "musegadget")) }
+            if (baseDir != null) AvatarSync.clearCache(baseDir)
         }
         clearPrewarmedVoiceLink(clearVmCache = true)
         refreshStateFromDisk()
@@ -1430,7 +2006,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    fun startVoiceCall() {
+    /** Starts a call. [source] is how it was triggered —
+     *  "wake" (wake word), "tap" (the on-screen button) or
+     *  "adb" (the admin broadcast) — and is what the
+     *  detection log records; only wake-started calls are
+     *  subject to the false-accept watchdog. */
+    fun startVoiceCall(source: String = "tap") {
         val nowElapsed = SystemClock.elapsedRealtime()
         if (nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
             return
@@ -1461,8 +2042,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             }
             callGen = ++nextCallGen
             activeCallGen = callGen
-            activeCallOwnerKey = pairing.ownerKey()
+            activeCallOwnerKey = pairing.pairingId
         }
+
+        closeSoundPlayer()
 
         // Discard pre-wake audio so the spoken "Hey Muse" wake phrase (and local wake chime)
         // is never transmitted to Muse as a user chat utterance.
@@ -1474,6 +2057,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         wakeDisplayAndBringToFront()
         EarconPlayer.playWakeChime()
 
+        // The transport for this call, decided once here: a
+        // selected destination forces the video path (the only
+        // one that can carry the thread ID in SDK v0.1.0); the
+        // main chat follows the 音声/映像 setting. Kept in the
+        // state as callUsesVideo so the call screen renders the
+        // path actually used. The destination ID itself is
+        // never logged — only that one is set.
+        val destSelected = selectedDestination() != null
+        val callVideo = DestinationPolicy.useVideoCall(destSelected, _state.value.videoCallEnabled)
+
         _state.update { s ->
             if (isCallGenActive(callGen)) {
                 s.copy(
@@ -1481,6 +2074,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     hangupSeconds = 0,
                     callEndsAtElapsedMs = SystemClock.elapsedRealtime() + s.sessionLimitSec * 1000L,
                     transcriptText = "",
+                    callUsesVideo = callVideo,
                     liveVideoActive = false,
                     videoTransport = "",
                     errorSeverity = ErrorSeverity.NONE,
@@ -1489,6 +2083,55 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             } else s
         }
         diagLog("Diag: Call start sessionLimitSec=" + _state.value.sessionLimitSec)
+        diagLog(
+            "Diag: Call path: " + when {
+                callVideo && destSelected -> "video (destination set; the video path carries the thread_id)"
+                callVideo -> "video (main chat, video setting)"
+                else -> "audio (main chat, audio setting)"
+            },
+        )
+        recordCallStart(source, callVideo)
+        if (source == "wake") {
+            // False-accept watchdog (wake-started calls
+            // only): once the call connects, if the mic never
+            // picks up a person speaking toward the device
+            // within FalseAcceptPolicy.WINDOW_MS, the wake is
+            // judged a false accept and the call is hung up.
+            // The audio loop feeds the probe frame by frame.
+            val probe = FalseAcceptPolicy.Probe()
+            falseAcceptProbe = probe
+            falseAcceptProbeGen = callGen
+            scope.launch {
+                var connectedAtMs = 0L
+                var waitedMs = 0L
+                while (isCallGenActive(callGen) && waitedMs < 20_000L) {
+                    val phase = _state.value.callPhase
+                    if (phase != CallPhase.CONNECTING && phase != CallPhase.WAKING_VM &&
+                        phase != CallPhase.IDLE
+                    ) {
+                        connectedAtMs = SystemClock.elapsedRealtime()
+                        break
+                    }
+                    delay(100L)
+                    waitedMs += 100L
+                }
+                if (connectedAtMs == 0L) return@launch
+                while (isCallGenActive(callGen)) {
+                    if (probe.heardVoice) return@launch
+                    val elapsed = SystemClock.elapsedRealtime() - connectedAtMs
+                    if (probe.shouldAutoHangup(elapsed)) {
+                        diagLog(
+                            "Diag: False-accept watchdog: no voice-level input" +
+                                " (maxRms=" + probe.maxRms.toInt() + "), auto hangup",
+                        )
+                        callEndMaxRms = probe.maxRms.toInt()
+                        hangupCall("auto_false_accept")
+                        return@launch
+                    }
+                    delay(200L)
+                }
+            }
+        }
 
         val launchedJob = scope.launch {
             val pm = appContext?.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -1508,7 +2151,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             var voiceLinkStop: CompletableDeferred<Unit>? = null
             val callStartMs = SystemClock.elapsedRealtime()
             try {
-                val ownerKey = pairing.ownerKey()
+                val ownerKey = pairing.pairingId
                 val apiRoot = ServerHosts.apiRoot(pairing.apiUrlV2)
                 flushPendingEndCalls(ownerKey)
 
@@ -1533,7 +2176,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         if (!isCallGenActive(callGen)) return null
                         if (status == 401) {
                             val (updated, _) = rotateDeviceTokenWithStatus(pairing)
-                            if (!isCallGenActive(callGen) || !st.pairingMatchesOwner(ownerKey)) return null
+                            if (!isCallGenActive(callGen) || !st.matchesPairing(ownerKey)) return null
                             if (!updated) {
                                 _state.update { s ->
                                     if (isCallGenActive(callGen)) s.copy(
@@ -1543,7 +2186,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                 }
                                 return null
                             }
-                            val refreshed = st.loadPairing()?.takeIf { it.ownerKey() == ownerKey } ?: return null
+                            val refreshed = st.loadPairing()?.takeIf { it.pairingId == ownerKey } ?: return null
                             val retry = MuseApi.fetchVmsWithStatus(refreshed.accessToken, apiRoot)
                             vms = retry.first
                             status = retry.second
@@ -1588,7 +2231,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             device = dummyDesc,
                             registerDevice = false,
                             appId = "hatch-web",
-                            ownerGuard = { st.pairingMatchesOwner(ownerKey) },
+                            ownerGuard = { st.matchesPairing(ownerKey) },
                         )
                         val sessJob = launch {
                             val outcome = candidate.run(stopDef)
@@ -1598,11 +2241,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                         s.copy(callPhase = CallPhase.WAKING_VM)
                                     } else s
                                 }
-                                wakeGate.request(ownerKey, targetVmId) {
-                                    if (!isCallGenActive(callGen)) return@request null
-                                    val current = st.loadPairing()?.takeIf { it.ownerKey() == ownerKey } ?: return@request null
-                                    MuseApi.wakeVm(current.accessToken, targetVmId, ServerHosts.apiRoot(current.apiUrlV2))
-                                }
+                                st.wake(pairing, targetVmId)
                             }
                         }
                         try {
@@ -1629,7 +2268,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                 }
                                 delay(4000L)
                                 if (!isCallGenActive(callGen)) return null
-                                val latestAccess = st.loadPairing()?.takeIf { it.ownerKey() == ownerKey }?.accessToken ?: return null
+                                val latestAccess = st.loadPairing()?.takeIf { it.pairingId == ownerKey }?.accessToken ?: return null
                                 val refreshedVms = MuseApi.fetchVmsWithStatus(latestAccess, apiRoot).first
                                 val updated = MuseApi.selectVm(refreshedVms, targetVmId)
                                 if (updated != null) {
@@ -1655,7 +2294,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val createdTrack = AndroidPcm24kTrack()
                 synchronized(callLock) {
                     if (!isCallGenActive(callGen)) {
-                        createdTrack.release()
+                        createdTrack.close()
                         return@launch
                     }
                     track = createdTrack
@@ -1776,7 +2415,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         },
                     )
 
-                val useVideoCall = _state.value.videoCallEnabled
+                val useVideoCall = callVideo
                 h264Decoder.resetSession()
 
                 suspend fun runOnSession(session: LinkSession, usedPrewarmed: Boolean) {
@@ -1786,6 +2425,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             session = session,
                             deviceId = pairing.nodeId,
                             videoSink = h264Decoder,
+                            // Destination side chat: the SDK's
+                            // video call carries the thread ID
+                            // into the join (see docs/
+                            // destination-chat.md). The ID value
+                            // itself is never logged.
+                            threadId = selectedDestination()?.id,
                             halfDuplex = true,
                             silenceTimer = silenceTimer,
                             overallTimeoutSec = _state.value.sessionLimitSec.toDouble(),
@@ -1901,7 +2546,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 }
                 voiceLinkStop?.complete(Unit)
                 try {
-                    track?.release()
+                    track?.close()
                 } catch (_: Exception) {
                 }
                 if (endedAsActiveCall) {
@@ -1915,6 +2560,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             hangupSeconds = 0,
                             callEndsAtElapsedMs = 0L,
                             micRms = 0,
+                            callUsesVideo = false,
                             liveVideoActive = false,
                             videoTransport = "",
                             postHangupGuardUntilElapsedMs = SystemClock.elapsedRealtime() + POST_HANGUP_GUARD_MS,
@@ -1924,6 +2570,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         ensurePrewarmedVoiceLink(delayMs = 500L)
                         triggerAvatarSync(delayMs = 1_500L)
                     }
+                    recordCallEnd("finished", callEndMaxRms)
+                    callEndMaxRms = null
+                    falseAcceptProbe = null
+                    falseAcceptProbeGen = 0L
                     diagLog("Diag: Call end (call job finished)")
                 }
                 try {
@@ -2020,6 +2670,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 hangupSeconds = 0,
                 callEndsAtElapsedMs = 0L,
                 micRms = 0,
+                callUsesVideo = false,
                 liveVideoActive = false,
                 videoTransport = "",
                 postHangupGuardUntilElapsedMs = guardUntil,
@@ -2027,6 +2678,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
 
         if (wasActive) {
+            recordCallEnd(reason, callEndMaxRms)
+            callEndMaxRms = null
+            falseAcceptProbe = null
+            falseAcceptProbeGen = 0L
             EarconPlayer.playEndChime()
         }
 
@@ -2034,7 +2689,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         if (tr != null) {
             scope.launch {
                 try {
-                    tr.release()
+                    tr.close()
                 } catch (_: Exception) {
                 }
             }
@@ -2063,11 +2718,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     ) {
         if (ownerKey.isEmpty()) return
         val st = store
-        if (st != null && !st.pairingMatchesOwner(ownerKey)) return
+        if (st != null && !st.matchesPairing(ownerKey)) return
         val now = SystemClock.elapsedRealtime()
         val queued = synchronized(pendingEndCallsLock) {
-            if (st != null && !st.pairingMatchesOwner(ownerKey)) {
-                pendingEndCalls.removeIf { it.ownerKey != (st.loadPairing()?.ownerKey() ?: "") }
+            if (st != null && !st.matchesPairing(ownerKey)) {
+                pendingEndCalls.removeIf { it.ownerKey != (st.loadPairing()?.pairingId ?: "") }
                 false
             } else {
                 pendingEndCalls.removeIf {
@@ -2105,7 +2760,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     ) = endCallFlushMutex.withLock {
         if (ownerKey.isEmpty()) return@withLock
         val st = store
-        if (st != null && !st.pairingMatchesOwner(ownerKey)) {
+        if (st != null && !st.matchesPairing(ownerKey)) {
             synchronized(pendingEndCallsLock) { prunePendingEndCallsLocked() }
             return@withLock
         }
@@ -2125,7 +2780,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         for (item in snapshot) {
             if (item.ownerKey != link.ownerKey) continue
-            if (st != null && !st.pairingMatchesOwner(ownerKey)) break
+            if (st != null && !st.matchesPairing(ownerKey)) break
             if (activeControlLink.get() !== link || !ctrlSession.isReadyAndOpen) break
             var done = false
             try {
@@ -2383,6 +3038,37 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 }
             }
         }
+        // AMeDAS actuals for today's column: from 17:00 the
+        // short-term forecast no longer carries today's
+        // temperatures, so the day's observed extremes at the
+        // region's temperature point take their place (rendered
+        // in light orange via BoardDay.tempsActual). Any failure
+        // leaves the forecast-parsed values untouched — after
+        // 17:00 those are null, so the column shows "—" rather
+        // than anything stale, per the board's fail-safe rule.
+        if (useAmedasActuals(LocalDateTime.now()) && region.tempPointName.isNotEmpty()) {
+            val weeklyNow = _state.value.board.weekly
+            if (weeklyNow.isNotEmpty() && nowMs - amedasLastTryMs >= 10 * 60_000L) {
+                amedasLastTryMs = nowMs
+                val extremes = fetchAmedasTodayExtremes(region.tempPointName)
+                if (extremes != null && regionStillCurrent(region)) {
+                    _state.update { s ->
+                        val days = s.board.weekly
+                        if (days.isEmpty()) {
+                            s
+                        } else {
+                            val first = days[0].copy(
+                                tempMax = extremes.first,
+                                tempMin = extremes.second,
+                                tempsActual = true,
+                            )
+                            s.copy(board = s.board.copy(weekly = listOf(first) + days.drop(1)))
+                        }
+                    }
+                    diagLog("Diag: Board AMeDAS actuals applied to today's column")
+                }
+            }
+        }
         val warnBody = boardHttpGet(region.warningUrl, 15_000, BoardUrls.BOARD_UA)
         if (warnBody != null && regionStillCurrent(region)) {
             try {
@@ -2518,6 +3204,89 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         updateRegionOptions(prefOptions, areaOptions, cityOptions)
     }
 
+    /** Resolves (and caches) the AMeDAS station code for a
+     *  temperature point name. The station table is cached on
+     *  disk like the area master and only fetched when the point
+     *  is unknown; a name with no temperature-observing station
+     *  resolves to null and is retried on the next board pass. */
+    private fun resolveAmedasStationCode(pointName: String): String? {
+        if (amedasStationCode != null && amedasStationPointName == pointName) {
+            return amedasStationCode
+        }
+        val ctx = appContext ?: return null
+        val file = File(ctx.filesDir, AMEDAS_TABLE_FILE)
+        if (file.isFile) {
+            try {
+                val code = parseAmedasStationCode(file.readText(Charsets.UTF_8), pointName)
+                if (code != null) {
+                    amedasStationCode = code
+                    amedasStationPointName = pointName
+                    return code
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "AMeDAS table cache parse failed", e)
+            }
+        }
+        val body = boardHttpGet(BoardUrls.JMA_AMEDAS_TABLE, 20_000, BoardUrls.BOARD_UA)
+            ?: return null
+        val code = try {
+            parseAmedasStationCode(body, pointName)
+        } catch (e: Exception) {
+            Log.w(TAG, "AMeDAS table parse failed", e)
+            null
+        } ?: return null
+        try {
+            file.writeText(body, Charsets.UTF_8)
+        } catch (_: Exception) {
+        }
+        amedasStationCode = code
+        amedasStationPointName = pointName
+        diagLog("Diag: Board AMeDAS station resolved for the temperature point")
+        return code
+    }
+
+    /**
+     * Today's AMeDAS temperature extremes at the region's
+     * temperature point, or null on any failure (unknown point,
+     * fetch failure, no usable records). Finished 3-hour blocks
+     * are cached in memory for the day; the block still in
+     * progress is always refetched so the extremes stay current.
+     */
+    private fun fetchAmedasTodayExtremes(pointName: String): Pair<Int, Int>? {
+        val code = resolveAmedasStationCode(pointName) ?: return null
+        val now = LocalDateTime.now()
+        val today = now.toLocalDate()
+        if (amedasBlockCacheDate != today) {
+            amedasBlockCache.clear()
+            amedasBlockCacheDate = today
+        }
+        val bodies = ArrayList<String>()
+        for (blockHour in listOf(0, 3, 6, 9, 12, 15, 18, 21)) {
+            if (blockHour > now.hour) break
+            val key = "$today/$blockHour"
+            // The block covering [blockHour, blockHour+3) is
+            // complete once the clock passes its end.
+            val complete = now.hour >= blockHour + 3
+            val cached = if (complete) amedasBlockCache[key] else null
+            if (cached != null) {
+                bodies += cached
+                continue
+            }
+            val body = boardHttpGet(
+                BoardUrls.amedasPointUrl(code, today, blockHour), 15_000, BoardUrls.BOARD_UA,
+            ) ?: continue
+            if (complete) amedasBlockCache[key] = body
+            bodies += body
+        }
+        if (bodies.isEmpty()) return null
+        return try {
+            parseAmedasDayExtremes(bodies)
+        } catch (e: Exception) {
+            Log.w(TAG, "AMeDAS extremes parse failed", e)
+            null
+        }
+    }
+
     private fun ensureAvatarSyncLoop() {
         if (avatarSyncLoopJob?.isActive == true) return
         avatarSyncLoopJob = scope.launch {
@@ -2536,24 +3305,25 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     @Synchronized
     private fun triggerAvatarSync(delayMs: Long = 0L) {
         val st = store ?: return
+        val baseDir = storeDir ?: return
         if (appContext == null) return
         if (avatarSyncJob?.isActive == true) return
         avatarSyncJob = scope.launch {
             if (delayMs > 0L) delay(delayMs)
             val pairing = st.loadPairing() ?: return@launch
             val link = activeControlLink.get() ?: return@launch
-            val ownerKey = pairing.ownerKey()
+            val ownerKey = pairing.pairingId
             val session = link.session
             if (link.ownerKey != ownerKey || !session.isReadyAndOpen) return@launch
             avatarSyncOwnerKey = ownerKey
-            val synced = AvatarSync.sync(session, st.dir, ownerKey) { updated ->
-                if (st.pairingMatchesOwner(ownerKey)) {
+            val synced = AvatarSync.sync(session, baseDir, ownerKey) { updated ->
+                if (st.matchesPairing(ownerKey)) {
                     _state.update { s ->
                         if (s.pairedOwnerKey == ownerKey || s.pairedOwnerKey.isEmpty()) s.copy(avatarAssets = updated) else s
                     }
                 }
             }
-            if (st.pairingMatchesOwner(ownerKey) && _state.value.avatarAssets != synced) {
+            if (st.matchesPairing(ownerKey) && _state.value.avatarAssets != synced) {
                 _state.update { s ->
                     if (s.pairedOwnerKey == ownerKey || s.pairedOwnerKey.isEmpty()) s.copy(avatarAssets = synced) else s
                 }
@@ -2561,7 +3331,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    private fun restartLinkLoop(forOwnerKey: String = store?.loadPairing()?.ownerKey() ?: "", clearVmCache: Boolean = false) {
+    private fun restartLinkLoop(forOwnerKey: String = store?.loadPairing()?.pairingId ?: "", clearVmCache: Boolean = false) {
         clearPrewarmedVoiceLink(clearVmCache = clearVmCache)
         val oldStop = linkStopDeferred
         linkStopDeferred = null
@@ -2639,7 +3409,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val pairing = st.loadPairing() ?: return
         val target = cachedVmTarget ?: return
         if (isCallActive || !isNetworkOnline()) return
-        if (target.ownerKey != pairing.ownerKey()) return
+        if (target.ownerKey != pairing.pairingId) return
 
         synchronized(prewarmLock) {
             val existing = prewarmedVoiceLink
@@ -2657,7 +3427,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 if (isCallActive || !isNetworkOnline()) return@launch
                 val curTarget = cachedVmTarget ?: return@launch
                 val curPairing = st.loadPairing() ?: return@launch
-                val ownerKey = curPairing.ownerKey()
+                val ownerKey = curPairing.pairingId
                 if (curTarget.ownerKey != ownerKey) return@launch
 
                 val stopDef = CompletableDeferred<Unit>()
@@ -2668,7 +3438,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     device = buildDeviceDescription(curPairing.nodeId),
                     registerDevice = false,
                     appId = "hatch-web",
-                    ownerGuard = { st.pairingMatchesOwner(ownerKey) },
+                    ownerGuard = { st.matchesPairing(ownerKey) },
                 )
                 val startedAt = SystemClock.elapsedRealtime()
                 lateinit var holder: PrewarmedVoiceLink
@@ -2737,16 +3507,17 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         apiRoot: String,
         session: LinkSession,
         resolvedMuseName: String?,
+        sessionSeq: Long = nextControlSessionSeq.incrementAndGet(),
     ) {
         val st = store
         if (ownerKey.isEmpty() || !session.isReadyAndOpen) return
-        if (st != null && !st.pairingMatchesOwner(ownerKey)) return
+        if (st != null && !st.matchesPairing(ownerKey)) return
         val link = activeControlLink.updateAndGet { cur ->
             when {
-                cur == null -> OwnedControlSession(ownerKey, session)
+                cur == null -> OwnedControlSession(ownerKey, session, sessionSeq)
                 cur.ownerKey == ownerKey && cur.session === session -> cur
-                cur.ownerKey == ownerKey && cur.session.isReadyAndOpen && cur.session.sessionSeq > session.sessionSeq -> cur
-                else -> OwnedControlSession(ownerKey, session)
+                cur.ownerKey == ownerKey && cur.session.isReadyAndOpen && cur.seq > sessionSeq -> cur
+                else -> OwnedControlSession(ownerKey, session, sessionSeq)
             }
         }
         if (link == null || link.session !== session || !session.isReadyAndOpen) {
@@ -2755,14 +3526,15 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             }
             return
         }
-        if (st != null && !st.pairingMatchesOwner(ownerKey)) {
+        if (st != null && !st.matchesPairing(ownerKey)) {
             activeControlLink.compareAndSet(link, null)
             return
         }
         cacheVmTarget(ownerKey, vmId, vmAuthToken, noiseHost, apiRoot)
-        val diskAvatar = if (st != null) {
-            val (liveOwner, loaded) = AvatarSync.reconcileAndLoadCache(st.dir) {
-                st.loadPairing()?.ownerKey() ?: ""
+        val baseDir = storeDir
+        val diskAvatar = if (st != null && baseDir != null) {
+            val (liveOwner, loaded) = AvatarSync.reconcileAndLoadCache(baseDir) {
+                st.loadPairing()?.pairingId ?: ""
             }
             if (liveOwner == ownerKey) loaded else return
         } else {
@@ -2770,7 +3542,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         val name = resolvedMuseName?.takeIf { it.isNotBlank() } ?: "Muse"
         _state.update { prev ->
-            if (activeControlLink.get() !== link || !session.isReadyAndOpen || (st != null && !st.pairingMatchesOwner(ownerKey))) {
+            if (activeControlLink.get() !== link || !session.isReadyAndOpen || (st != null && !st.matchesPairing(ownerKey))) {
                 prev
             } else {
                 val sameOwner = prev.pairedOwnerKey == ownerKey
@@ -2822,10 +3594,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     delay(3000L)
                     continue
                 }
-                val ownerKey = pairing.ownerKey()
+                val ownerKey = pairing.pairingId
                 activeLinkOwnerKey = ownerKey
                 if (!isNetworkOnline()) {
-                    if (st.pairingMatchesOwner(ownerKey)) {
+                    if (st.matchesPairing(ownerKey)) {
                         _state.update {
                             it.copy(
                                 linkConnected = false,
@@ -2841,11 +3613,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
                 val apiRoot = ServerHosts.apiRoot(pairing.apiUrlV2)
                 val (vms, status) = MuseApi.fetchVmsWithStatus(pairing.accessToken, apiRoot)
-                if (!isActive || !st.pairingMatchesOwner(ownerKey)) continue
+                if (!isActive || !st.matchesPairing(ownerKey)) continue
                 if (authGate.onFetchStatus(ownerKey, status)) {
                     val rotResult = rotateDeviceTokenWithStatus(pairing)
                     val waitMs = authGate.delayAfterRefreshMs(ownerKey, rotResult.first, rotResult.second)
-                    if (isActive && waitMs > 0L && st.pairingMatchesOwner(ownerKey)) {
+                    if (isActive && waitMs > 0L && st.matchesPairing(ownerKey)) {
                         _state.update {
                             it.copy(
                                 linkConnected = false,
@@ -2865,7 +3637,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val chosen = MuseApi.selectVm(vms, pairing.preferredVmId)
                 val vmId = chosen?.let { MuseApi.vmSessionId(it) } ?: ""
                 if (chosen == null || vmId.isEmpty()) {
-                    if (st.pairingMatchesOwner(ownerKey)) {
+                    if (st.matchesPairing(ownerKey)) {
                         _state.update { it.copy(linkConnected = false, linkStatusText = "VM取得待機中") }
                     }
                     delay(backoffMs)
@@ -2877,6 +3649,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 linkStopDeferred = stopDef
                 val noiseHost = ServerHosts.noiseHost(pairing.noiseHost)
                 val sessionStartMs = SystemClock.elapsedRealtime()
+                val sessionSeq = nextControlSessionSeq.incrementAndGet()
                 lateinit var session: LinkSession
                 session = LinkSession(
                     noiseHost = noiseHost,
@@ -2884,7 +3657,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     vmAuthToken = chosen.vmAuthToken,
                     device = buildDeviceDescription(pairing.nodeId),
                     registerDevice = true,
-                    ownerGuard = { st.pairingMatchesOwner(ownerKey) },
+                    ownerGuard = { st.matchesPairing(ownerKey) },
                     onRegistered = { resolvedMuseName ->
                         handleControlRegistered(
                             ownerKey = ownerKey,
@@ -2895,20 +3668,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             apiRoot = apiRoot,
                             session = session,
                             resolvedMuseName = resolvedMuseName,
+                            sessionSeq = sessionSeq,
                         )
                     },
-                    onCommand = { cmdName, params ->
-                        if (!st.pairingMatchesOwner(ownerKey)) {
-                            JSONObject().put("ok", false).put("error", "unpaired")
-                        } else {
-                            executeDeviceCommand(cmdName, params, ownerKey)
-                        }
-                    },
+                    commands = { buildDeviceCommands(this, ownerKey, runtimeSoundPlayer) },
+                    crashReports = st.crashReports,
                 )
 
                 val outcome = runControlSession(ownerKey, session, stopDef)
                 if (!isActive) break
-                if (!st.pairingMatchesOwner(ownerKey)) continue
+                if (!st.matchesPairing(ownerKey)) continue
 
                 when (outcome) {
                     LinkOutcome.UNPAIRED -> {
@@ -2917,10 +3686,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         }
                     }
                     LinkOutcome.UNREACHABLE -> {
-                        wakeGate.request(ownerKey, vmId) {
-                            val current = st.loadPairing()?.takeIf { it.ownerKey() == ownerKey } ?: return@request null
-                            MuseApi.wakeVm(current.accessToken, vmId, ServerHosts.apiRoot(current.apiUrlV2))
-                        }
+                        st.wake(pairing, vmId)
                         delay(5000L)
                     }
                     LinkOutcome.STOPPED -> delay(500L)
@@ -2948,9 +3714,6 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    private val wakeGate = WakeGate(SystemClock::elapsedRealtime)
-    private val rotationGate = RotationGate(SystemClock::elapsedRealtime)
-
     internal suspend fun runControlSession(
         ownerKey: String,
         session: LinkSession,
@@ -2960,12 +3723,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val outcome = try {
             session.run(stopDef)
         } finally {
+            closeSoundPlayer()
             activeControlLink.updateAndGet { cur ->
                 if (cur != null && (cur.session === session || !cur.session.isReadyAndOpen)) null else cur
             }
         }
         if (!currentCoroutineContext().isActive) return outcome
-        if (st != null && !st.pairingMatchesOwner(ownerKey)) return outcome
+        if (st != null && !st.matchesPairing(ownerKey)) return outcome
         _state.update { s ->
             if (hasLiveControlSession(ownerKey)) s
             else s.copy(
@@ -2981,14 +3745,18 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val stillPaired = st?.loadPairing() != null
         if (!stillPaired) {
             stopBlePairing()
+            closeSoundPlayer()
             linkStopDeferred?.complete(Unit)
             activeControlLink.set(null)
+            val baseDir = storeDir ?: appContext?.let { File(it.filesDir, "musegadget") }
             if (st != null) {
                 synchronized(pendingEndCallsLock) { prunePendingEndCallsLocked() }
-                AvatarSync.reconcileAndLoadCache(st.dir) { st.loadPairing()?.ownerKey() ?: "" }
+                if (baseDir != null) {
+                    AvatarSync.reconcileAndLoadCache(baseDir) { st.loadPairing()?.pairingId ?: "" }
+                }
             } else {
                 clearPendingEndCalls()
-                appContext?.let { AvatarSync.clearCache(File(it.filesDir, "musegadget")) }
+                if (baseDir != null) AvatarSync.clearCache(baseDir)
             }
             clearPrewarmedVoiceLink(clearVmCache = true)
             avatarSyncJob?.cancel()
@@ -3015,44 +3783,105 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    private suspend fun rotateDeviceTokenWithStatus(pairing: SavedPairing): Pair<Boolean, Int?> =
-        rotationGate.run(pairing.refreshToken) {
-            val st = store ?: return@run false to null
-            val result = st.rotate(pairing) {
-                MuseApi.refreshDeviceToken(
-                    refreshToken = pairing.refreshToken,
-                    deviceId = pairing.nodeId,
-                    apiRoot = ServerHosts.apiRoot(pairing.apiUrlV2),
-                    sdkToken = try { st.loadSdkToken() } catch (_: Exception) { null },
-                )
-            }
-            if (result.first || result.second == 401) clearPrewarmedVoiceLink(clearVmCache = true)
-            if (result.second == 401 && st.loadPairing() == null) {
-                handleAuthUnpaired("refresh_rejected", "デバイストークンが拒否されました。再ペアリングしてください。")
-            }
-            result
+    private suspend fun rotateDeviceTokenWithStatus(pairing: SavedPairing): Pair<Boolean, Int?> {
+        val st = store ?: return false to null
+        val result = st.refresh(pairing)
+        if (result.first || result.second == 401) clearPrewarmedVoiceLink(clearVmCache = true)
+        if (result.second == 401 && st.loadPairing() == null) {
+            handleAuthUnpaired("refresh_rejected", "デバイストークンが拒否されました。再ペアリングしてください。")
+        }
+        return result
+    }
+
+    /** Identity presented to Muse when this device registers. */
+    internal data class DeviceIdentity(
+        val displayName: String,
+        val modelId: String,
+        val modelName: String,
+    )
+
+    /**
+     * Resolve the registration identity from the device's Build values.
+     * Echo Show 5 hardware (checkers / cronos) keeps the long-standing
+     * Echo identity; anything else (smartphones) presents itself with its
+     * own manufacturer + model so paired devices stay distinguishable in
+     * the Muse app's device list.
+     */
+    internal fun deviceIdentity(manufacturer: String?, model: String?, device: String?): DeviceIdentity {
+        val maker = manufacturer?.trim().orEmpty()
+        val modelTrim = model?.trim().orEmpty()
+        val deviceTrim = device?.trim().orEmpty()
+        if (deviceTrim == "checkers" || deviceTrim == "cronos" || modelTrim == "Echo Show 5") {
+            return DeviceIdentity(
+                displayName = "Echo Show 5",
+                modelId = "echo-show-5-cronos",
+                modelName = "Amazon Echo Show 5 2nd Gen",
+            )
+        }
+        val name = when {
+            modelTrim.isEmpty() -> maker
+            maker.isEmpty() || modelTrim.startsWith(maker, ignoreCase = true) -> modelTrim
+            else -> "$maker $modelTrim"
+        }.ifEmpty { "Android Device" }
+        val id = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+            .ifEmpty { "android-device" }
+        return DeviceIdentity(displayName = name, modelId = id, modelName = name)
+    }
+
+    internal fun deviceGuide(identity: DeviceIdentity): String =
+        if (identity.modelId == "echo-show-5-cronos") {
+            DEVICE_GUIDE_MD
+        } else {
+            """# ${identity.modelName}
+
+An Android smartphone running Echo Muse as a standby voice terminal with local Hey Muse wake-word detection.
+
+- Supports hands-free realtime voice conversations and live captions on screen.
+- Supports `echomuse.health` to inspect `sdk_version`, uptime, memory, and wake-word status.
+- Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
+- Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds)."""
         }
 
-    private fun buildDeviceDescription(nodeId: String): DeviceDescription {
-        val healthCmd = JSONObject()
-            .put("description", "Report uptime, free memory, Wi-Fi state, and Hey Muse wake-word status on Echo Show 5.")
-            .put("required", JSONObject())
-            .put("optional", JSONObject())
-        val cardCmd = JSONObject()
-            .put("description", "Show or clear a short text note on the Echo Show 5 ambient standby display.")
-            .put("required", JSONObject().put("text", JSONObject().put("type", "string").put("description", "Note text to pin on screen, or empty string to clear.")))
-            .put("optional", JSONObject())
-        return DeviceDescription(
+    internal fun buildDeviceDescription(nodeId: String): DeviceDescription =
+        buildDeviceDescription(
+            nodeId,
+            deviceIdentity(Build.MANUFACTURER, Build.MODEL, Build.DEVICE),
+        )
+
+    internal fun buildDeviceDescription(nodeId: String, identity: DeviceIdentity): DeviceDescription =
+        DeviceDescription(
             nodeId = nodeId,
-            displayName = "Echo Show 5",
+            displayName = identity.displayName,
             version = MuseApi.APP_VERSION,
-            modelId = "echo-show-5-cronos",
-            modelName = "Amazon Echo Show 5 2nd Gen",
-            guide = DEVICE_GUIDE_MD,
-            commands = mapOf(
-                "device.health" to healthCmd,
-                "display.card" to cardCmd,
-            ),
+            modelId = identity.modelId,
+            modelName = identity.modelName,
+            guide = deviceGuide(identity),
+        )
+
+    internal fun buildDeviceCommands(
+        session: LinkSession,
+        ownerKey: String,
+        player: SoundPlayer,
+    ): List<Command> {
+        suspend fun invokeGuarded(cmdName: String, params: JSONObject): JSONObject {
+            if (store?.matchesPairing(ownerKey) != true) {
+                throw CommandFailure("unpaired", "unpaired")
+            }
+            return executeDeviceCommand(cmdName, params, ownerKey)
+        }
+        return listOf(
+            session.soundPlayCommand(player),
+            Command(
+                name = "echomuse.health",
+                description = "Report muse-gadget-android sdk_version, uptime, JVM memory usage, and Hey Muse wake-word status on Echo Show 5.",
+            ) { params -> invokeGuarded("echomuse.health", params) },
+            Command(
+                name = "display.card",
+                description = "Show or clear a short text note on the Echo Show 5 ambient standby display.",
+                required = mapOf(
+                    "text" to Parameter(JsonType.STRING, "Note text to pin on screen, or empty string to clear."),
+                ),
+            ) { params -> invokeGuarded("display.card", params) },
         )
     }
 
@@ -3063,28 +3892,28 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         onBeforeStateUpdateForTest: (() -> Unit)? = null,
     ): JSONObject {
         return when (name) {
-            "device.health" -> {
+            "echomuse.health" -> {
                 val rt = Runtime.getRuntime()
                 val s = _state.value
-                val payload = JSONObject()
+                JSONObject()
+                    .put("sdk_version", BuildConfig.MUSE_GADGET_SDK_VERSION)
                     .put("uptime_seconds", SystemClock.elapsedRealtime() / 1000L)
                     .put("jvm_used_mb", (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024))
                     .put("wake_word_enabled", s.wakeWordEnabled)
                     .put("wake_listening_active", s.wakeListeningActive)
                     .put("hardware_mic_muted", s.hardwareMicMuted)
-                JSONObject().put("ok", true).put("payload", payload)
             }
             "display.card" -> {
                 val st = store
-                if (ownerKey != null && st != null && !st.pairingMatchesOwner(ownerKey)) {
-                    return JSONObject().put("ok", false).put("error", "unpaired")
+                if (ownerKey != null && st != null && !st.matchesPairing(ownerKey)) {
+                    throw CommandFailure("unpaired", "unpaired")
                 }
                 val text = sanitizeDisplayText(params.optString("text", "")).trim().take(200)
                 onBeforeStateUpdateForTest?.invoke()
                 var accepted = true
                 _state.update { prev ->
                     val ownerValid = ownerKey == null ||
-                        ((st == null || st.pairingMatchesOwner(ownerKey)) &&
+                        ((st == null || st.matchesPairing(ownerKey)) &&
                             (prev.pairedOwnerKey == ownerKey || (st == null && prev.pairedOwnerKey.isEmpty())))
                     if (!ownerValid) {
                         accepted = false
@@ -3094,12 +3923,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     }
                 }
                 if (!accepted) {
-                    JSONObject().put("ok", false).put("error", "unpaired")
+                    throw CommandFailure("unpaired", "unpaired")
                 } else {
-                    JSONObject().put("ok", true).put("payload", JSONObject().put("pinned", text))
+                    JSONObject().put("pinned", text)
                 }
             }
-            else -> JSONObject().put("ok", false).put("error", "unknown command: $name")
+            else -> throw CommandFailure("unsupported", "unknown command: $name")
         }
     }
 
@@ -3184,6 +4013,15 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             }
                             val rms = kotlin.math.sqrt(sumSq / readTotal)
                             if (rms > diagMaxRms) diagMaxRms = rms
+                            // False-accept probe: while a
+                            // wake-started call runs, feed every
+                            // frame's level to its watchdog.
+                            val probe = falseAcceptProbe
+                            if (probe != null && isCallActive &&
+                                falseAcceptProbeGen == activeCallGen
+                            ) {
+                                probe.onFrameRms(rms)
+                            }
                         } catch (_: Exception) {
                         }
 
@@ -3226,8 +4064,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         if (cur.hardwareMicMuted != hwMuted) {
                             diagLog("Diag: hwMuted -> " + hwMuted + " zeroFrames=" + zeroFrames)
                         }
+                        var wakeScore = 0f
                         if (woke || cur.wakeListeningActive != shouldDetect || cur.hardwareMicMuted != hwMuted) {
                             val score = if (woke) detector.takePeakScore() else 0f
+                            if (woke) wakeScore = score
                             _state.update { s ->
                                 s.copy(
                                     wakeListeningActive = shouldDetect,
@@ -3267,7 +4107,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         if (woke && !isCallActive) {
                             detector.reset()
                             diagLog("Diag: Detector reset (wake detected)")
-                            startVoiceCall()
+                            appendDetectionLog(
+                                DetectionLogPolicy.wakeLine(
+                                    System.currentTimeMillis(),
+                                    wakeScore,
+                                    wakeSensitivityLabel(),
+                                ),
+                            )
+                            startVoiceCall("wake")
                         }
                     }
                 } catch (e: CancellationException) {
@@ -3327,6 +4174,11 @@ class EchoMuseService : Service() {
         return START_STICKY
     }
 
+    override fun onDestroy() {
+        EchoMuseRuntime.closeSoundPlayer()
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun createNotificationChannel() {
@@ -3371,6 +4223,9 @@ class AdminCommandReceiver : BroadcastReceiver() {
         const val ACTION_RESUME_WAKE = "jp.nuits.echomuse.ACTION_RESUME_WAKE"
         const val ACTION_SET_CALENDAR_URLS = "jp.nuits.echomuse.ACTION_SET_CALENDAR_URLS"
         const val ACTION_CLEAR_CALENDAR_URLS = "jp.nuits.echomuse.ACTION_CLEAR_CALENDAR_URLS"
+        const val ACTION_SET_DESTINATION = "jp.nuits.echomuse.ACTION_SET_DESTINATION"
+        const val ACTION_CLEAR_DESTINATION = "jp.nuits.echomuse.ACTION_CLEAR_DESTINATION"
+        const val ACTION_GENERATE_DESTINATION = "jp.nuits.echomuse.ACTION_GENERATE_DESTINATION"
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -3399,7 +4254,7 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 resultData = "OK: stopped"
             }
             ACTION_START_CALL -> {
-                EchoMuseRuntime.startVoiceCall()
+                EchoMuseRuntime.startVoiceCall("adb")
                 resultCode = 0
                 resultData = "OK: starting call"
             }
@@ -3447,6 +4302,45 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 EchoMuseRuntime.setCalendarIcsUrls("")
                 resultCode = 0
                 resultData = "OK: calendar feeds cleared"
+            }
+            ACTION_SET_DESTINATION -> {
+                // Sets the voice-call destination side chat
+                // (extras "id" and "label"). The ID is a secret
+                // of the same class as the ICS addresses: it is
+                // never logged and never echoed back — only the
+                // entry count and success/failure are reported.
+                val id = intent.getStringExtra("id") ?: ""
+                val label = intent.getStringExtra("label") ?: ""
+                val accepted = EchoMuseRuntime.setDestination(id, label)
+                val n = EchoMuseRuntime.destinationEntries().size
+                resultCode = if (accepted) 0 else 1
+                resultData = if (accepted) {
+                    "OK: destination set (entries=$n)"
+                } else {
+                    "ERROR: destination rejected"
+                }
+            }
+            ACTION_CLEAR_DESTINATION -> {
+                // Back to the main chat; saved entries are kept.
+                EchoMuseRuntime.clearDestination()
+                resultCode = 0
+                resultData = "OK: destination cleared"
+            }
+            ACTION_GENERATE_DESTINATION -> {
+                // Creates a destination with an app-generated ID
+                // for a brand-new reception chat (extra "label").
+                // The generated ID is deliberately NOT returned:
+                // it can be read back only on the device itself
+                // (settings dialog / authenticated web editor).
+                val label = intent.getStringExtra("label") ?: ""
+                val accepted = EchoMuseRuntime.generateDestination(label)
+                val n = EchoMuseRuntime.destinationEntries().size
+                resultCode = if (accepted) 0 else 1
+                resultData = if (accepted) {
+                    "OK: destination generated (entries=$n)"
+                } else {
+                    "ERROR: destination label rejected"
+                }
             }
             "jp.nuits.echomuse.ACTION_PREVIEW_UI" -> {
                 val mode = intent.getStringExtra("mode") ?: "reset"

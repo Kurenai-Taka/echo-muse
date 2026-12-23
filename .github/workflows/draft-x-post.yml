@@ -3,6 +3,9 @@ name: Draft X Post to Slack
 # main への push のたびに、X 投稿の下書きを生成して Slack へ送る。
 # 実際に投稿するかどうかは Slack を見て人間が判断する（Human-in-the-Loop）。
 # X API は使わないので課金は発生しない。
+# 動作には Secrets（GEMINI_API_KEY / SLACK_WEBHOOK_URL）の登録が必要。
+# 未設定の場合はエラーにせず、ジョブを成功扱いでスキップする
+# （フォーク直後のリポジトリで push のたびに失敗しないようにするため）。
 
 on:
   push:
@@ -20,22 +23,40 @@ jobs:
     # ブランチ削除 push では発火しない
     if: github.event.deleted != true
     steps:
+      # Secrets 未設定なら以降のステップをすべてスキップする（ジョブ自体は成功）
+      - name: Check secrets
+        id: check_secrets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -n "${GEMINI_API_KEY}" ] && [ -n "${SLACK_WEBHOOK_URL}" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice::GEMINI_API_KEY / SLACK_WEBHOOK_URL が未設定のため、X 投稿の下書き作成をスキップします。"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.check_secrets.outputs.enabled == 'true'
         with:
           # before..after の範囲をたどるため全履歴を取得する
           fetch-depth: 0
 
       - name: Set up Python
+        if: steps.check_secrets.outputs.enabled == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
       - name: Install dependencies
+        if: steps.check_secrets.outputs.enabled == 'true'
         run: pip install google-genai
 
       # コミットメッセージは env 経由で受け取り、ファイルへ書き出す
       # （run: の中に ${{ }} を直接展開しない＝インジェクション対策）
       - name: Collect commit messages
+        if: steps.check_secrets.outputs.enabled == 'true'
         env:
           EVENT_NAME: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
@@ -60,6 +81,7 @@ jobs:
           cat "${OUT}"
 
       - name: Generate draft and send to Slack
+        if: steps.check_secrets.outputs.enabled == 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

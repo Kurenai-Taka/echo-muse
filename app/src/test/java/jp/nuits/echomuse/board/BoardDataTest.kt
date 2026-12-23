@@ -339,4 +339,69 @@ class BoardDataTest {
         assertEquals(60 * 60_000L, infoIntervalMs(LocalDateTime.of(2026, 12, 20, 4, 0)))
         assertEquals(15 * 60_000L, infoIntervalMs(LocalDateTime.of(2026, 12, 20, 4, 30)))
     }
+
+    // -- AMeDAS actuals for today's column (from 17:00) --
+
+    @Test
+    fun amedasGateStartsAtSeventeen() {
+        assertFalse(useAmedasActuals(LocalDateTime.of(2026, 12, 23, 16, 59)))
+        assertTrue(useAmedasActuals(LocalDateTime.of(2026, 12, 23, 17, 0)))
+        assertTrue(useAmedasActuals(LocalDateTime.of(2026, 12, 23, 23, 59)))
+        assertFalse(useAmedasActuals(LocalDateTime.of(2026, 12, 23, 0, 30)))
+    }
+
+    private val amedasTableJson = """
+        {"44132":{"type":"A","elems":"11111111","kjName":"東京"},
+         "46106":{"type":"A","elems":"11111111","kjName":"横浜"},
+         "99999":{"type":"C","elems":"01111111","kjName":"横浜"}}
+    """.trimIndent()
+
+    @Test
+    fun amedasStationResolutionMatchesNameAndRequiresTemp() {
+        // 99999 has the same name but does not observe
+        // temperature (elems[0] != '1'), so 46106 wins.
+        assertEquals("46106", parseAmedasStationCode(amedasTableJson, "横浜"))
+        assertEquals("44132", parseAmedasStationCode(amedasTableJson, "東京"))
+        assertNull(parseAmedasStationCode(amedasTableJson, "存在しない"))
+        assertNull(parseAmedasStationCode(amedasTableJson, ""))
+    }
+
+    @Test
+    fun amedasExtremesComeFromTempValuesOnly() {
+        // The maxTemp/minTemp record fields are decoys (previous
+        // day's carry-overs in early records): extremes must be
+        // computed from the temp values alone.
+        val block1 = """
+            {"20261223000000":{"temp":[6.1,0],"maxTemp":[11.3,0],"minTemp":[2.0,0]},
+             "20261223001000":{"temp":[5.9,0]}}
+        """.trimIndent()
+        val block2 = """
+            {"20261223120000":{"temp":[9.4,1]},
+             "20261223121000":{"temp":[9.6,0]}}
+        """.trimIndent()
+        assertEquals(10 to 6, parseAmedasDayExtremes(listOf(block1, block2)))
+    }
+
+    @Test
+    fun amedasExtremesSkipBadQualityAndMissing() {
+        val block = """
+            {"20261223000000":{"temp":[6.1,8]},
+             "20261223001000":{"temp":[7.0,0]},
+             "20261223002000":{"humidity":[80,0]},
+             "20261223003000":{"temp":[5.0,1]}}
+        """.trimIndent()
+        // Flag 8 is not usable; the record without temp is out.
+        assertEquals(7 to 5, parseAmedasDayExtremes(listOf(block)))
+        assertNull(parseAmedasDayExtremes(listOf("""{"20261223000000":{"temp":[6.1,8]}}""")))
+        assertNull(parseAmedasDayExtremes(listOf("{}")))
+        assertNull(parseAmedasDayExtremes(emptyList()))
+        assertNull(parseAmedasDayExtremes(listOf("not json")))
+    }
+
+    @Test
+    fun boardDayDefaultsToForecastTemps() {
+        val day = BoardDay("23日", "水", "100", 9, 4)
+        assertFalse(day.tempsActual)
+        assertTrue(day.copy(tempsActual = true).tempsActual)
+    }
 }

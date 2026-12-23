@@ -9,6 +9,7 @@
     - 投稿文をコードブロックで表示（コピペ・編集用）
     - 今回のコミット一覧
     - X の Web Intent ボタン（投稿文が入力済みの投稿画面が開く）
+    - Threads の Web Intent ボタン（同じ文案が入力済みの投稿画面が開く）
 - 秘密情報は環境変数からのみ受け取る（このファイルには含めない）
 """
 
@@ -119,6 +120,15 @@ def main():
     draft_body = gemini_draft(commits) or fallback_draft(commits)
     tweet_text = f"{draft_body}\n{REPO_URL}"
     intent_url = "https://twitter.com/intent/tweet?text=" + urllib.parse.quote(tweet_text)
+    # Threads の公式 Web インテントは text と url を分けて受け取る。
+    # text に URL 入り本文をそのまま渡すと URL が二重になるため、
+    # 本文は text、リポジトリ URL は url パラメータで渡す。
+    threads_intent_url = (
+        "https://www.threads.com/intent/post?text="
+        + urllib.parse.quote(draft_body)
+        + "&url="
+        + urllib.parse.quote(REPO_URL)
+    )
 
     # コードブロック表示用にバッククォートの連続を無害化する
     tweet_for_block = tweet_text.replace("```", "`` `")
@@ -157,7 +167,16 @@ def main():
                         },
                         "url": intent_url,
                         "style": "primary",
-                    }
+                    },
+                    {
+                        "type": "button",
+                        "text": {
+                            "type": "plain_text",
+                            "text": "Threadsで投稿画面を開く（自動入力）",
+                            "emoji": True,
+                        },
+                        "url": threads_intent_url,
+                    },
                 ],
             },
         ],

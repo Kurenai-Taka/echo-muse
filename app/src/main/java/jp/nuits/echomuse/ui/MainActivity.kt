@@ -71,17 +71,20 @@ import jp.nuits.echomuse.board.IcsFeedPolicy
 import jp.nuits.echomuse.board.IcsUrlReject
 import jp.nuits.echomuse.board.IcsUrlsValidation
 import jp.nuits.echomuse.board.validateCalendarUrlsText
+import jp.nuits.echomuse.board.NameplatePolicy
+import jp.nuits.echomuse.board.SlideTransition
+import jp.nuits.echomuse.board.SlideshowPolicy
 import jp.nuits.echomuse.board.weatherKind
 import jp.nuits.echomuse.board.weatherText
-import jp.nuits.echomuse.protocol.AvatarAssets
-import jp.nuits.echomuse.protocol.GadgetStateStore
+import jp.nuits.muse.protocol.AvatarAssets
+import jp.nuits.muse.protocol.GadgetStateStore
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.EchoMuseRuntime
 import jp.nuits.echomuse.service.EchoMuseService
 import jp.nuits.echomuse.service.EchoMuseUiState
 import jp.nuits.echomuse.service.ErrorSeverity
 import jp.nuits.echomuse.service.ScreenStage
-import jp.nuits.echomuse.wakeword.WakeSensitivity
+import jp.nuits.muse.wakeword.WakeSensitivity
 import jp.nuits.echomuse.web.QrCode
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -277,11 +280,24 @@ class MainActivity : Activity() {
     private lateinit var webSetupOverlay: FrameLayout
     private lateinit var webSetupPinText: TextView
     private lateinit var webSetupUrlText: TextView
+    private lateinit var webSetupUrlCaption: TextView
     private lateinit var webSetupQrView: ImageView
+    private lateinit var webSetupQrToggle: TextView
     private lateinit var webSetupRemainText: TextView
     private lateinit var webSetupScreenStatus: TextView
-    private var webSetupQrForUrl: String? = null
+    private var webSetupQrForText: String? = null
     private var webSetupQrPx: Int = 264
+    /** Which QR the web setup screen shows: the access URL
+     *  (false) or the detection-log download URL (true). The
+     *  log viewer's QR button sets it before opening this
+     *  screen; the settings rows that open the screen for
+     *  setup reset it. */
+    private var webSetupQrShowLog: Boolean = false
+
+    // Detection log viewer (settings bottom row): a read-only
+    // scrollable view of the ring log, newest first.
+    private lateinit var detectionLogOverlay: FrameLayout
+    private lateinit var detectionLogTextView: TextView
 
     // Standby views
     private lateinit var micState: TextView
@@ -343,6 +359,126 @@ class MainActivity : Activity() {
         val temps: TextView,
     )
 
+    /**
+     * One slideshow surface: two stacked photo views plus a
+     * black fade view, driven by [show] with the selected
+     * transition pattern. Animations are ViewPropertyAnimator
+     * only (a few hundred ms, one view at a time) so the Echo's
+     * GPU stays ahead of them; the slow zoom is a single
+     * full-interval scale animation.
+     */
+    private inner class SlideSurface(
+        private val back: ImageView,
+        private val front: ImageView,
+        private val fade: View,
+    ) {
+        private var showingFront = false
+        private var hasImage = false
+
+        fun show(bitmap: Bitmap, transition: SlideTransition, intervalMs: Long) {
+            val incoming = if (showingFront) back else front
+            val outgoing = if (showingFront) front else back
+            incoming.animate().cancel()
+            outgoing.animate().cancel()
+            fade.animate().cancel()
+            incoming.setImageBitmap(bitmap)
+            incoming.visibility = View.VISIBLE
+            val first = !hasImage
+            when {
+                first || transition == SlideTransition.NONE -> {
+                    incoming.alpha = 1f
+                    incoming.translationX = 0f
+                    incoming.scaleX = 1f
+                    incoming.scaleY = 1f
+                    outgoing.visibility = View.GONE
+                    if (!first && transition == SlideTransition.SLOW_ZOOM) {
+                        startZoom(incoming, intervalMs)
+                    }
+                }
+                transition == SlideTransition.CROSSFADE -> {
+                    incoming.alpha = 0f
+                    incoming.translationX = 0f
+                    incoming.scaleX = 1f
+                    incoming.scaleY = 1f
+                    outgoing.visibility = View.VISIBLE
+                    incoming.animate().alpha(1f)
+                        .setDuration(SlideshowPolicy.CROSSFADE_MS)
+                        .withEndAction {
+                            outgoing.visibility = View.GONE
+                            outgoing.alpha = 1f
+                        }
+                        .start()
+                }
+                transition == SlideTransition.SLIDE -> {
+                    incoming.alpha = 1f
+                    incoming.scaleX = 1f
+                    incoming.scaleY = 1f
+                    val w = if (incoming.width > 0) {
+                        incoming.width.toFloat()
+                    } else {
+                        resources.displayMetrics.widthPixels.toFloat()
+                    }
+                    incoming.translationX = w
+                    outgoing.visibility = View.VISIBLE
+                    incoming.animate().translationX(0f)
+                        .setDuration(600L)
+                        .withEndAction { outgoing.visibility = View.GONE }
+                        .start()
+                }
+                transition == SlideTransition.BLACK_FADE -> {
+                    fade.visibility = View.VISIBLE
+                    fade.animate().alpha(1f).setDuration(300L)
+                        .withEndAction {
+                            incoming.alpha = 1f
+                            incoming.translationX = 0f
+                            incoming.scaleX = 1f
+                            incoming.scaleY = 1f
+                            outgoing.visibility = View.GONE
+                            fade.animate().alpha(0f).setDuration(300L)
+                                .withEndAction { fade.visibility = View.GONE }
+                                .start()
+                        }
+                        .start()
+                }
+                transition == SlideTransition.SLOW_ZOOM -> {
+                    incoming.alpha = 1f
+                    incoming.translationX = 0f
+                    outgoing.visibility = View.GONE
+                    startZoom(incoming, intervalMs)
+                }
+                else -> {
+                    // RANDOM reaches here already resolved.
+                    incoming.alpha = 1f
+                    outgoing.visibility = View.GONE
+                }
+            }
+            showingFront = !showingFront
+            hasImage = true
+        }
+
+        private fun startZoom(view: ImageView, intervalMs: Long) {
+            view.scaleX = 1f
+            view.scaleY = 1f
+            view.animate().scaleX(1.08f).scaleY(1.08f)
+                .setDuration(intervalMs)
+                .setInterpolator(android.view.animation.LinearInterpolator())
+                .start()
+        }
+
+        fun hide() {
+            back.animate().cancel()
+            front.animate().cancel()
+            fade.animate().cancel()
+            back.visibility = View.GONE
+            front.visibility = View.GONE
+            fade.visibility = View.GONE
+            back.alpha = 1f
+            front.alpha = 1f
+            fade.alpha = 0f
+            hasImage = false
+        }
+    }
+
     private lateinit var callHeaderText: TextView
     private lateinit var callLiveVideoView: TextureView
     private lateinit var callAvatarImage: ImageView
@@ -352,7 +488,6 @@ class MainActivity : Activity() {
     private lateinit var jumpLatestBtn: TextView
     private lateinit var bargeInBtn: TextView
     private lateinit var callName: TextView
-    private lateinit var callMode: TextView
 
     // Avatar & live H.264 media state
     private var loadedStillKey: String? = null
@@ -380,6 +515,91 @@ class MainActivity : Activity() {
     // Settings views
     private lateinit var tokenStatus: TextView
     private lateinit var pairStatus: TextView
+    private lateinit var destStatus: TextView
+    private lateinit var slideshowStatus: TextView
+    private lateinit var transitionButton: TextView
+
+    /** Standby destination label (both layouts share the field;
+     *  only one layout is built per device). Shown as a small
+     *  nameplate straddling the bottom edge of the avatar disc. */
+    private lateinit var destLabelView: TextView
+
+    // Nameplate geometry, in the plate parent's coordinates (the
+    // portrait group on the Echo, the avatar frame on the phone):
+    // the disc's center X and bottom-edge Y the plate straddles,
+    // plus the plate's metrics. The layout builders set these;
+    // the landscape calendar-shrink layout moves them with the
+    // disc (see applyLandscapeCalendarLayout).
+    private var destPlateCenterX: Int = 170
+    private var destPlateBottomY: Int = 329
+    private var destPlateHeight: Int = 30
+    private var destPlatePadH: Int = 14
+    private var destPlateMinW: Int = 110
+    private var destPlateMaxW: Int = 330
+
+    private fun makeDestPlate(sizePx: Int, radius: Float): TextView =
+        label("", sizePx).apply {
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            // One line, always: the plate's width is fixed (see
+            // layoutDestPlate), and a label too long for it
+            // marquee-scrolls inside the plate instead of
+            // wrapping to a second line or being clipped.
+            // Marquee only runs while the view is selected, so
+            // the plate stays selected.
+            ellipsize = android.text.TextUtils.TruncateAt.MARQUEE
+            marqueeRepeatLimit = -1
+            setHorizontallyScrolling(true)
+            isSelected = true
+            setTextColor(0xFFE8ECF7.toInt())
+            background = roundedBg(0xE61A2138.toInt(), radius, 0xFF4A5878.toInt(), 1)
+        }
+
+    /** Sizes the nameplate to its FIXED width (see
+     *  [NameplatePolicy]: the reference text plus a couple of
+     *  characters of headroom, whatever label is showing) and
+     *  positions it straddling the avatar disc's bottom edge.
+     *  Called when the text changes and whenever the avatar
+     *  geometry moves. */
+    private fun layoutDestPlate() {
+        if (!::destLabelView.isInitialized) return
+        val lp = destLabelView.layoutParams as? FrameLayout.LayoutParams ?: return
+        val paint = destLabelView.paint
+        val w = NameplatePolicy.fixedWidth(
+            referenceTextWidth = paint.measureText(NameplatePolicy.REFERENCE_TEXT),
+            extraCharWidth = paint.measureText(NameplatePolicy.EXTRA_CHAR_SAMPLE),
+            padH = destPlatePadH,
+            minW = destPlateMinW,
+            maxW = destPlateMaxW,
+        )
+        val x = destPlateCenterX - w / 2
+        val y = destPlateBottomY - destPlateHeight / 2
+        if (lp.width == w && lp.height == destPlateHeight &&
+            lp.leftMargin == x && lp.topMargin == y
+        ) return
+        lp.width = w
+        lp.height = destPlateHeight
+        lp.leftMargin = x
+        lp.topMargin = y
+        destLabelView.layoutParams = lp
+    }
+
+    // Settings idle auto-return (see SettingsTimeout): the last
+    // touch while the settings were up, and whether they were up
+    // on the previous tick (opening them starts the clock).
+    private var settingsLastTouchMs: Long = 0L
+    private var settingsWasOpen: Boolean = false
+    private var settingsDialogOpen: Boolean = false
+
+    // Background slideshow surfaces/state (see tickSlideshow).
+    private var slideSurfaces: List<SlideSurface> = emptyList()
+    private var slideScrims: List<View> = emptyList()
+    private var slideLakeViews: List<View> = emptyList()
+    private var slidesActive: Boolean = false
+    private var slideIndex: Int = 0
+    private var slideLastSwitchMs: Long = 0L
+    private var slideLoadedVersion: Int = -1
+    private val slideRandom = java.util.Random()
     private lateinit var wakeSwitch: android.widget.Switch
     private lateinit var modeButtons: List<TextView>
     private lateinit var sensitivityCaption: TextView
@@ -387,7 +607,7 @@ class MainActivity : Activity() {
     private var sensitivityDimmed = false
     private lateinit var sessionLimitButtons: Map<Int, TextView>
     private lateinit var kioskSwitch: android.widget.Switch
-    private lateinit var diagLogSwitch: android.widget.Switch
+    private lateinit var detectionLogStatus: TextView
     private lateinit var boardSwitch: android.widget.Switch
     private lateinit var weeklyHeading: TextView
     private lateinit var regionPrefButton: TextView
@@ -496,6 +716,8 @@ class MainActivity : Activity() {
             while (isActive) {
                 updateClockText()
                 updateCallRemainingText()
+                checkSettingsAutoReturn()
+                tickSlideshow()
                 if (portraitMode) {
                     // No burn-in walk on the phone: the card stack
                     // reflows instead, and the panel is the user's
@@ -549,6 +771,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (::detectionLogOverlay.isInitialized && detectionLogOverlay.visibility == View.VISIBLE) {
+            detectionLogOverlay.visibility = View.GONE
+            return
+        }
         if (::webSetupOverlay.isInitialized && webSetupOverlay.visibility == View.VISIBLE) {
             EchoMuseRuntime.stopWebSetup()
             webSetupOverlay.visibility = View.GONE
@@ -640,6 +866,7 @@ class MainActivity : Activity() {
         setupContainer = buildSetupLayout()
         settingsOverlay = buildSettingsOverlay()
         webSetupOverlay = buildWebSetupOverlay()
+        detectionLogOverlay = buildDetectionLogOverlay()
 
         perimeterView = PerimeterFrameView(this)
         dimScrimView = View(this).apply {
@@ -653,6 +880,7 @@ class MainActivity : Activity() {
         rootFrame.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(webSetupOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(detectionLogOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(perimeterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
@@ -718,7 +946,14 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) walk.touch(true)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            walk.touch(true)
+            // Any touch while the settings are up restarts the
+            // idle auto-return clock.
+            if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
+                settingsLastTouchMs = System.currentTimeMillis()
+            }
+        }
         val handled = super.dispatchTouchEvent(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             walk.touch(false)
@@ -727,12 +962,42 @@ class MainActivity : Activity() {
     }
 
     private fun buildStandbyLayout() = FrameLayout(this).apply {
+        // Background slideshow layer: photo pair + black fade
+        // view + readability scrim, all under everything else
+        // and hidden while no photo is stored (the lake shows
+        // exactly as before). The scrim sits above the photos
+        // and below the panel, so the clock and cards stay
+        // readable over any photo.
+        val slideBack = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        place(slideBack, 0, 0, 960, 480)
+        val slideFront = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        place(slideFront, 0, 0, 960, 480)
+        val slideFade = View(context).apply {
+            setBackgroundColor(Color.BLACK)
+            alpha = 0f
+            visibility = View.GONE
+        }
+        place(slideFade, 0, 0, 960, 480)
+        val slideScrim = View(context).apply {
+            setBackgroundColor(SlideshowPolicy.SCRIM_COLOR)
+            visibility = View.GONE
+        }
+        place(slideScrim, 0, 0, 960, 480)
+        slideSurfaces = listOf(SlideSurface(slideBack, slideFront, slideFade))
+        slideScrims = listOf(slideScrim)
         val lake = ImageView(context).apply {
             setImageResource(R.drawable.lake)
             scaleType = ImageView.ScaleType.FIT_XY
             translationX = 55f
         }
         place(lake, -67, -34, 1094, 548)
+        slideLakeViews = listOf(lake)
         val shade = View(context).apply {
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(0x000A1536, 0x9E0A1536.toInt(), 0xBB0B1639.toInt()))
@@ -915,6 +1180,21 @@ class MainActivity : Activity() {
             )
         }
         portrait.place(landscapeCalCard, -86, 198, 452, 152)
+        // Destination chat nameplate: a small pill straddling the
+        // avatar disc's bottom edge, so which chat voice calls
+        // land in reads at a glance. A child of the portrait
+        // group (added last, so it draws on top), it follows the
+        // burn-in walk with the avatar; the calendar-shrink
+        // layout re-straddles it on the smaller disc.
+        destPlateCenterX = 170
+        destPlateBottomY = 329
+        destPlateHeight = 30
+        destPlatePadH = 14
+        destPlateMinW = 110
+        destPlateMaxW = 330
+        destLabelView = makeDestPlate(15, 15f)
+        portrait.addView(destLabelView, FrameLayout.LayoutParams(110, 30))
+        layoutDestPlate()
         standbyPrimaryTitle = label("", 23, true).apply {
             setTextColor(ink)
             setPadding(44, 0, 44, 0)
@@ -947,6 +1227,31 @@ class MainActivity : Activity() {
         fun px(v: Int): Int = (v * u).toInt()
         val cardBg = 0xE61B2342.toInt()
         val root = FrameLayout(this)
+        // Background slideshow layer behind the card stack
+        // (plus a second surface inside the hero card, added
+        // below): hidden while no photo is stored, so the phone
+        // standby looks exactly as before.
+        val slideBack = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        val slideFront = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        val slideFade = View(this).apply {
+            setBackgroundColor(Color.BLACK)
+            alpha = 0f
+            visibility = View.GONE
+        }
+        val slideScrim = View(this).apply {
+            setBackgroundColor(SlideshowPolicy.SCRIM_COLOR)
+            visibility = View.GONE
+        }
+        root.addView(slideBack, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        root.addView(slideFront, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        root.addView(slideFade, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        root.addView(slideScrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val stack = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(stack, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         stack.setPadding(px(40), px(30), px(40), px(40))
@@ -999,6 +1304,27 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
         }
         hero.addView(lake, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // The hero card is the portrait standby's dominant
+        // surface, so it carries its own slideshow surface over
+        // the lake (the lake returns when the last photo goes).
+        // The hero's shade gradient below stays on top for
+        // readability.
+        val heroSlideBack = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        val heroSlideFront = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+        val heroSlideFade = View(this).apply {
+            setBackgroundColor(Color.BLACK)
+            alpha = 0f
+            visibility = View.GONE
+        }
+        hero.addView(heroSlideBack, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        hero.addView(heroSlideFront, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        hero.addView(heroSlideFade, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val shadeView = View(this).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
@@ -1058,6 +1384,20 @@ class MainActivity : Activity() {
             setPadding(px(30), 0, px(30), 0)
         }
         standbyPrimaryCard.addView(standbyPrimaryTitle, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // Destination chat nameplate: a small pill straddling
+        // the avatar disc's bottom edge (disc at (10,10,310) in
+        // this frame), so which chat voice calls land in reads
+        // at a glance. A child of the avatar frame, added after
+        // the card so it draws on top.
+        destPlateCenterX = px(165)
+        destPlateBottomY = px(320)
+        destPlateHeight = px(46)
+        destPlatePadH = px(22)
+        destPlateMinW = px(170)
+        destPlateMaxW = px(600)
+        destLabelView = makeDestPlate(px(30), px(23).toFloat())
+        avatarFrame.addView(destLabelView, FrameLayout.LayoutParams(px(170), px(46)))
+        layoutDestPlate()
         addToStack(hero, px(500), px(30))
         clockGroup = hero
 
@@ -1067,6 +1407,13 @@ class MainActivity : Activity() {
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
         addToStack(talk, px(124), px(30))
+
+        slideSurfaces = listOf(
+            SlideSurface(slideBack, slideFront, slideFade),
+            SlideSurface(heroSlideBack, heroSlideFront, heroSlideFade),
+        )
+        slideScrims = listOf(slideScrim)
+        slideLakeViews = listOf(lake)
 
         // Warning card: the shared InfoBandView, shown as a static
         // rounded card by restartBand's portrait branch.
@@ -1206,6 +1553,11 @@ class MainActivity : Activity() {
             val minT = if (today.tempMin != null) "最低 ${today.tempMin}°" else ""
             if (todayTempMaxText.text.toString() != maxT) todayTempMaxText.text = maxT
             if (todayTempMinText.text.toString() != minT) todayTempMinText.text = minT
+            // AMeDAS actuals (after 17:00) in light orange, like
+            // the landscape weekly column.
+            val actualColor = 0xFFFFB37A.toInt()
+            todayTempMaxText.setTextColor(if (today.tempsActual) actualColor else 0xFFFFAB91.toInt())
+            todayTempMinText.setTextColor(if (today.tempsActual) actualColor else 0xFF8ECBFF.toInt())
         }
         updateCalendarCard()
     }
@@ -1349,8 +1701,6 @@ class MainActivity : Activity() {
             icon(R.drawable.ic_wave, 34, mint)
         }
         place(callName, 484, 28, 276, 54)
-        callMode = label("", 18).apply { setTextColor(0xFFB4C1DF.toInt()); gravity = Gravity.END or Gravity.CENTER_VERTICAL }
-        place(callMode, 768, 28, 152, 54)
         callRemainingText = label("", 28, true).apply {
             setTextColor(0xFFFFFFFF.toInt())
             gravity = Gravity.CENTER
@@ -1539,7 +1889,7 @@ class MainActivity : Activity() {
         val switchW = if (portraitMode) spx(150) else 80
         val switchH = if (portraitMode) spx(72) else 36
         val switchMinW = if (portraitMode) spx(130) else 70
-        val contentH = if (portraitMode) firstRowY + rowPitch * 12 + rowH + spx(70) else 580
+        val contentH = if (portraitMode) firstRowY + rowPitch * 15 + rowH + spx(70) else 726
         // Rows live in a scrollable content frame so the list can
         // grow past the 480px-tall landscape canvas (v9 adds the
         // calendar row at the bottom); the header stays pinned
@@ -1586,7 +1936,18 @@ class MainActivity : Activity() {
             addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, optH).apply { marginStart = optMargin })
             return button
         }
-        val modes = row("通話モード")
+        // Call path setting. The 音声/映像 choice is the path
+        // for calls to the main chat; a call to a destination
+        // side chat always takes the video path (the only one
+        // that can carry the destination in SDK v0.1.0), which
+        // the note line under / beside the label says.
+        val modes = row("メイン宛ての経路")
+        val modeNote = label("サイドチャット宛ては常に映像経路", statusSize).apply { setTextColor(0xFFB4C1DF.toInt()) }
+        if (portraitMode) {
+            row("", divider = false).addView(modeNote)
+        } else {
+            modes.addView(modeNote)
+        }
         modeButtons = listOf("音声", "映像").mapIndexed { index, name ->
             modes.option(name) {
                 if (EchoMuseRuntime.state.value.videoCallEnabled != (index == 1)) EchoMuseRuntime.toggleVideoCallMode()
@@ -1677,14 +2038,6 @@ class MainActivity : Activity() {
             setOnClickListener { EchoMuseRuntime.setKioskEnabled(isChecked) }
         }
         row("常時全面").addView(kioskSwitch, switchW, switchH)
-        diagLogSwitch = android.widget.Switch(context).apply {
-            contentDescription = "診断ログ"
-            thumbTintList = android.content.res.ColorStateList(
-                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
-            switchMinWidth = switchMinW
-            setOnClickListener { EchoMuseRuntime.setWakeDiagLogEnabled(isChecked) }
-        }
-        row("診断ログ").addView(diagLogSwitch, switchW, switchH)
         boardSwitch = android.widget.Switch(context).apply {
             contentDescription = "天気・警報"
             thumbTintList = android.content.res.ColorStateList(
@@ -1724,9 +2077,148 @@ class MainActivity : Activity() {
         }
         calendar.option("Webから設定") {
             overlay.visibility = View.GONE
+            webSetupQrShowLog = false
             EchoMuseRuntime.startWebSetup()
             webSetupOverlay.visibility = View.VISIBLE
         }
+        // Destination side chat. The row shows only the label
+        // and the saved-entry count — the chat IDs themselves
+        // stay in the preferences and appear only inside the
+        // editors (these dialogs / the authenticated web page).
+        // 切替 cycles main → each saved entry → main; 新規作成
+        // creates a destination on the spot — fresh ID, fixed
+        // label, no input (the chat is named later in the Muse
+        // app); 編集 opens the ID + label editor.
+        val dest = row("宛先チャット")
+        destStatus = label("", statusSize).apply { setTextColor(0xFFB4C1DF.toInt()) }
+        dest.addView(destStatus)
+        dest.option("切替") { EchoMuseRuntime.cycleDestination() }
+        dest.option("新規作成") { EchoMuseRuntime.generateDestinationWithFixedLabel() }
+        dest.option("編集") {
+            overlay.visibility = View.GONE
+            showDestinationInputDialog()
+        }
+        // Background slideshow. Photos are added from the web
+        // setup page; from here they can be pinned to one photo
+        // or deleted, and the transition pattern chosen.
+        val slideshow = row("背景写真")
+        slideshowStatus = label("", statusSize).apply { setTextColor(0xFFB4C1DF.toInt()) }
+        slideshow.addView(slideshowStatus)
+        slideshow.option("固定") { showSlideshowPinDialog() }
+        slideshow.option("削除") { showSlideshowDeleteDialog() }
+        transitionButton = slideshow.option("") { EchoMuseRuntime.cycleSlideshowTransition() }.apply {
+            contentDescription = "切り替えパターン"
+        }
+        slideshow.option("Webから追加") {
+            overlay.visibility = View.GONE
+            webSetupQrShowLog = false
+            EchoMuseRuntime.startWebSetup()
+            webSetupOverlay.visibility = View.VISIBLE
+        }
+        // Detection log: the settings list's last row. The
+        // recording itself is always on (there is no toggle);
+        // the row shows the current size against the cap and
+        // opens the viewer. Downloads live on the web setup
+        // screen (the viewer's QR button leads there).
+        val detLog = row("検知ログ")
+        detectionLogStatus = label("", statusSize).apply { setTextColor(0xFFB4C1DF.toInt()) }
+        detLog.addView(detectionLogStatus)
+        detLog.option("見る") { showDetectionLog() }
+    }
+
+    /** The settings row's size readout for the detection
+     *  log: current size against the 512 KB cap. */
+    private fun detectionLogSizeText(bytes: Long): String {
+        val kb = (bytes + 1023) / 1024
+        return "${kb} KB / 512 KB"
+    }
+
+    /** Opens the detection log viewer with the current log
+     *  content, newest first (the file itself stays oldest
+     *  first; DetectionLogPolicy.displayText does the flip). */
+    private fun showDetectionLog() {
+        val text = EchoMuseRuntime.detectionLogText()
+        detectionLogTextView.text =
+            if (text.isBlank()) "（まだ記録がありません）"
+            else jp.nuits.echomuse.board.DetectionLogPolicy.displayText(text)
+        detectionLogOverlay.visibility = View.VISIBLE
+    }
+
+    /** The detection log viewer: title + close, a scrollable
+     *  monospace text area, and a footer with the QR-download
+     *  button (which starts a web setup session and shows
+     *  that screen with the log-download QR up). */
+    private fun buildDetectionLogOverlay() = FrameLayout(this).apply {
+        val overlay = this
+        setBackgroundColor(0xFF11172E.toInt())
+        visibility = View.GONE
+        isClickable = true
+        val dm = resources.displayMetrics
+        val pu = if (portraitMode) dm.widthPixels / 1080f else 1f
+        fun spx(v: Int): Int = if (portraitMode) (v * pu).toInt() else v
+        val canvasW = if (portraitMode) dm.widthPixels else 960
+        val marginX = if (portraitMode) spx(56) else 40
+        val titleSize = if (portraitMode) spx(52) else 30
+        place(label("検知ログ", titleSize, true).apply { gravity = Gravity.CENTER_VERTICAL },
+            marginX, if (portraitMode) spx(48) else 28, if (portraitMode) spx(500) else 300,
+            if (portraitMode) spx(84) else 54)
+        if (portraitMode) {
+            place(
+                centeredIconButton(R.drawable.ic_close, "閉じる", spx(44), spx(48).toFloat()) {
+                    overlay.visibility = View.GONE
+                },
+                canvasW - marginX - spx(96), spx(42), spx(96), spx(96),
+            )
+        } else {
+            place(roundButton(R.drawable.ic_close, "閉じる") { overlay.visibility = View.GONE }, 866, 28, 54, 54)
+        }
+        detectionLogTextView = TextView(context).apply {
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, if (portraitMode) spx(30).toFloat() else 15f)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.START
+            setPadding(if (portraitMode) spx(24) else 12, 8, 12, 8)
+        }
+        val scroll = ScrollView(context)
+        scroll.addView(
+            detectionLogTextView,
+            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+        )
+        if (portraitMode) {
+            place(scroll, marginX, spx(176), canvasW - marginX * 2, spx(1460))
+            place(label("新しい順に表示しています（記録は常時ON・上限512KB）", spx(34)).apply {
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setTextColor(0xFFB4C1DF.toInt())
+            }, marginX, spx(1660), canvasW - marginX * 2, spx(56))
+            place(label("QRでダウンロード", spx(40), true).apply {
+                setTextColor(ink)
+                background = roundedBg(mint, spx(38).toFloat())
+                setOnClickListener { openLogDownloadQr() }
+            }, marginX, spx(1750), canvasW - marginX * 2, spx(84))
+        } else {
+            place(scroll, marginX, 96, canvasW - marginX * 2, 292)
+            place(label("新しい順に表示しています（記録は常時ON・上限512KB）", 16).apply {
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setTextColor(0xFFB4C1DF.toInt())
+            }, marginX, 400, 560, 40)
+            place(label("QRでダウンロード", 17, true).apply {
+                setTextColor(ink)
+                background = roundedBg(mint, 24f)
+                setOnClickListener { openLogDownloadQr() }
+            }, 640, 398, 280, 48)
+        }
+    }
+
+    /** From the log viewer to the web setup screen, with the
+     *  QR switched to the detection-log download: one scan of
+     *  that QR downloads the log (the URL carries the
+     *  session's download-only token; no PIN step). */
+    private fun openLogDownloadQr() {
+        detectionLogOverlay.visibility = View.GONE
+        settingsOverlay.visibility = View.GONE
+        webSetupQrShowLog = true
+        EchoMuseRuntime.startWebSetup()
+        webSetupOverlay.visibility = View.VISIBLE
     }
 
     /** The web setup screen: while a web setup session runs, this
@@ -1772,16 +2264,21 @@ class MainActivity : Activity() {
                 0, spx(880), canvasW, spx(56))
             webSetupPinText = label("", spx(120), true)
             place(webSetupPinText, 0, spx(946), canvasW, spx(150))
-            place(label("アクセス用URL", spx(40)).apply { setTextColor(0xFFB4C1DF.toInt()) },
-                0, spx(1130), canvasW, spx(56))
+            webSetupUrlCaption = label("アクセス用URL", spx(40)).apply { setTextColor(0xFFB4C1DF.toInt()) }
+            place(webSetupUrlCaption, 0, spx(1130), canvasW, spx(56))
             webSetupUrlText = label("", spx(44)).apply { typeface = Typeface.MONOSPACE }
             place(webSetupUrlText, 0, spx(1196), canvasW, spx(64))
             webSetupRemainText = label("", spx(44))
             place(webSetupRemainText, 0, spx(1300), canvasW, spx(64))
             webSetupScreenStatus = label("", spx(40)).apply { setTextColor(mint) }
             place(webSetupScreenStatus, 0, spx(1390), canvasW, spx(60))
+            webSetupQrToggle = label("", spx(36), true).apply {
+                background = roundedBg(0x12FFFFFF, spx(38).toFloat(), 0x2BFFFFFF, 1)
+                setOnClickListener { toggleWebSetupQr() }
+            }
+            place(webSetupQrToggle, marginX, spx(1470), canvasW - marginX * 2, spx(76))
             place(label(noteText, spx(34)).apply { setTextColor(0xFF94A3B8.toInt()) },
-                marginX, spx(1520), canvasW - marginX * 2, spx(130))
+                marginX, spx(1590), canvasW - marginX * 2, spx(130))
         } else {
             webSetupQrPx = 264
             webSetupQrView = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_XY }
@@ -1792,10 +2289,11 @@ class MainActivity : Activity() {
             }, 380, 108, 200, 30)
             webSetupPinText = label("", 68, true).apply { gravity = Gravity.CENTER_VERTICAL or Gravity.START }
             place(webSetupPinText, 380, 138, 520, 88)
-            place(label("アクセス用URL", 20).apply {
+            webSetupUrlCaption = label("アクセス用URL", 20).apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 setTextColor(0xFFB4C1DF.toInt())
-            }, 380, 238, 300, 30)
+            }
+            place(webSetupUrlCaption, 380, 238, 300, 30)
             webSetupUrlText = label("", 23).apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 typeface = Typeface.MONOSPACE
@@ -1808,6 +2306,11 @@ class MainActivity : Activity() {
                 setTextColor(mint)
             }
             place(webSetupScreenStatus, 380, 366, 400, 34)
+            webSetupQrToggle = label("", 15, true).apply {
+                background = roundedBg(0x12FFFFFF, 22f, 0x2BFFFFFF, 1)
+                setOnClickListener { toggleWebSetupQr() }
+            }
+            place(webSetupQrToggle, 692, 320, 228, 44)
             place(label(noteText, 16).apply {
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 setTextColor(0xFF94A3B8.toInt())
@@ -1841,18 +2344,35 @@ class MainActivity : Activity() {
         return bmp
     }
 
+    /** Flips the web setup screen's QR between the access
+     *  URL and the detection-log download URL. */
+    private fun toggleWebSetupQr() {
+        webSetupQrShowLog = !webSetupQrShowLog
+        renderWebSetup(EchoMuseRuntime.state.value)
+    }
+
     private fun renderWebSetup(st: EchoMuseUiState) {
         if (!::webSetupOverlay.isInitialized) return
         webSetupScreenStatus.text = st.webSetupStatusText
         if (st.webSetupActive) {
             webSetupPinText.text = st.webSetupPin
-            webSetupUrlText.text = st.webSetupUrl
+            // Two QR modes: the access URL (the PIN flow), and
+            // the detection-log download URL, which carries
+            // the session's download-only token — the token
+            // itself is never printed as text, only encoded in
+            // the QR.
+            val logMode = webSetupQrShowLog && st.webSetupLogUrl.isNotEmpty()
+            val qrText = if (logMode) st.webSetupLogUrl else st.webSetupUrl
+            webSetupUrlCaption.text = if (logMode) "検知ログのダウンロード" else "アクセス用URL"
+            webSetupUrlText.text =
+                if (logMode) "QRを読み取るとダウンロードできます" else st.webSetupUrl
+            webSetupQrToggle.text = if (logMode) "アクセス用QRを表示" else "検知ログのQRを表示"
             val sec = st.webSetupRemainingSec
             webSetupRemainText.text = "残り %d:%02d".format(sec / 60, sec % 60)
-            if (st.webSetupUrl.isNotEmpty() && webSetupQrForUrl != st.webSetupUrl) {
-                webSetupQrForUrl = st.webSetupUrl
+            if (qrText.isNotEmpty() && webSetupQrForText != qrText) {
+                webSetupQrForText = qrText
                 try {
-                    webSetupQrView.setImageBitmap(qrBitmap(st.webSetupUrl, webSetupQrPx))
+                    webSetupQrView.setImageBitmap(qrBitmap(qrText, webSetupQrPx))
                 } catch (e: Exception) {
                     EchoMuseRuntime.diagLog("Diag: WebSetup QR failed: " + e.message)
                 }
@@ -1862,6 +2382,7 @@ class MainActivity : Activity() {
             // screen keeps only the outcome line.
             webSetupRemainText.text = ""
             webSetupPinText.text = "------"
+            webSetupQrShowLog = false
         }
     }
 
@@ -2003,6 +2524,156 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Destination chat editor. The chat ID is a secret of the
+     *  same class as the ICS addresses: stored only in the
+     *  on-device preferences, never written to code, logs, or
+     *  the repository. Saving with both fields empty clears the
+     *  destination (back to the main chat). */
+    private fun showDestinationInputDialog() {
+        settingsDialogOpen = true
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(6))
+        }
+        val note = TextView(this).apply {
+            text = "通話の宛先にするチャットの名前とIDを保存します。IDは端末の中だけに保存されます。両方空欄で保存すると、宛先をメインに戻します。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(0xFF94A3B8.toInt())
+        }
+        val labelInput = EditText(this).apply {
+            hint = "名前（例：受付用）"
+            setText(EchoMuseRuntime.destinationLabelText())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_DONE
+            setSingleLine(true)
+        }
+        val idInput = EditText(this).apply {
+            hint = "チャットID"
+            setText(EchoMuseRuntime.destinationIdText())
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_DONE
+            setSingleLine(true)
+        }
+        val counter = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0xFFFF949A.toInt())
+            setPadding(0, dp(6), 0, 0)
+        }
+        container.addView(note)
+        container.addView(labelInput)
+        container.addView(idInput)
+        container.addView(counter)
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("宛先チャット")
+            .setView(container)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("キャンセル", null)
+            .create()
+        dialog.setOnDismissListener {
+            settingsDialogOpen = false
+            settingsLastTouchMs = System.currentTimeMillis()
+        }
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val id = idInput.text.toString()
+            val label = labelInput.text.toString()
+            when {
+                id.isBlank() && label.isBlank() -> {
+                    EchoMuseRuntime.clearDestination()
+                    dialog.dismiss()
+                }
+                EchoMuseRuntime.setDestination(id, label) -> dialog.dismiss()
+                else -> counter.text = "IDと名前を確認してください（IDは空白なし・128文字まで、名前は40文字まで）"
+            }
+        }
+    }
+
+    /** Slideshow pin picker: one of the stored photos, or none
+     *  (the show rotates). Photos are labeled by number + stored
+     *  size only. */
+    private fun showSlideshowPinDialog() {
+        val st = EchoMuseRuntime.state.value
+        if (st.slideshowCount == 0) {
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("背景写真")
+                .setMessage("写真が登録されていません。Web設定ページから追加してください。")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        settingsDialogOpen = true
+        val sizes = EchoMuseRuntime.slideshowEntrySizes()
+        val items = arrayOf("固定しない（スライドショー）") + sizes.mapIndexed { i, bytes ->
+            "写真 ${i + 1}（${(bytes + 1023) / 1024} KB）"
+        }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("固定する写真")
+            .setSingleChoiceItems(items, st.slideshowPinnedIndex + 1) { d, which ->
+                EchoMuseRuntime.setSlideshowPinned(if (which == 0) null else which - 1)
+                d.dismiss()
+            }
+            .setNegativeButton("キャンセル", null)
+            .create()
+        dialog.setOnDismissListener {
+            settingsDialogOpen = false
+            settingsLastTouchMs = System.currentTimeMillis()
+        }
+        dialog.show()
+    }
+
+    /** Slideshow delete picker: multi-select bulk delete, plus
+     *  a delete-all button. Deleting the pinned photo clears
+     *  the pin and the show resumes with what is left. */
+    private fun showSlideshowDeleteDialog() {
+        val st = EchoMuseRuntime.state.value
+        if (st.slideshowCount == 0) {
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("背景写真")
+                .setMessage("写真が登録されていません。Web設定ページから追加してください。")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        settingsDialogOpen = true
+        val sizes = EchoMuseRuntime.slideshowEntrySizes()
+        val labels = sizes.mapIndexed { i, bytes ->
+            "写真 ${i + 1}（${(bytes + 1023) / 1024} KB）" +
+                if (i == st.slideshowPinnedIndex) "・固定中" else ""
+        }.toTypedArray()
+        val checked = BooleanArray(sizes.size)
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("背景写真を削除")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton("選択を削除") { _, _ ->
+                EchoMuseRuntime.deleteSlideshowPhotos(checked.indices.filter { checked[it] })
+            }
+            .setNeutralButton("すべて削除") { _, _ ->
+                EchoMuseRuntime.deleteSlideshowPhotos(sizes.indices.toList())
+            }
+            .setNegativeButton("キャンセル", null)
+            .create()
+        dialog.setOnDismissListener {
+            settingsDialogOpen = false
+            settingsLastTouchMs = System.currentTimeMillis()
+        }
+        dialog.show()
+    }
+
+    /** Display name of a slideshow transition pattern. */
+    private fun transitionLabel(transition: SlideTransition): String = when (transition) {
+        SlideTransition.CROSSFADE -> "クロスフェード"
+        SlideTransition.SLIDE -> "スライド"
+        SlideTransition.BLACK_FADE -> "黒フェード"
+        SlideTransition.SLOW_ZOOM -> "ゆっくりズーム"
+        SlideTransition.NONE -> "パターンなし"
+        SlideTransition.RANDOM -> "ランダム"
+    }
+
     private fun updateCallRemainingText() {
         if (!::callRemainingText.isInitialized) return
         val st = EchoMuseRuntime.state.value
@@ -2018,6 +2689,108 @@ class MainActivity : Activity() {
             callRemainingText.text = text
         }
         callRemainingText.visibility = if (text.isEmpty()) View.INVISIBLE else View.VISIBLE
+    }
+
+    /**
+     * Settings idle auto-return: closes the settings overlay
+     * (or an optionally-opened setup step) after
+     * SettingsTimeout.TIMEOUT_MS without a touch, returning to
+     * the standby screen. Never fires while the web setup
+     * overlay is up (that session has its own countdown), while
+     * the BLE pairing window is open, or while a settings
+     * dialog is showing.
+     */
+    private fun checkSettingsAutoReturn() {
+        if (!::settingsOverlay.isInitialized) return
+        val st = EchoMuseRuntime.state.value
+        val settingsVisible = settingsOverlay.visibility == View.VISIBLE
+        val setupOverride = st.effectiveStage == ScreenStage.SETUP && st.setupOverrideStep != null
+        if (settingsVisible || setupOverride) {
+            if (!settingsWasOpen) {
+                settingsWasOpen = true
+                settingsLastTouchMs = System.currentTimeMillis()
+            }
+        } else {
+            settingsWasOpen = false
+        }
+        val webVisible = ::webSetupOverlay.isInitialized &&
+            webSetupOverlay.visibility == View.VISIBLE
+        val enabled = (settingsVisible || setupOverride) && !webVisible &&
+            !st.pairingWindowOpen && !settingsDialogOpen
+        if (SettingsTimeout.isDue(System.currentTimeMillis(), settingsLastTouchMs, enabled)) {
+            if (settingsVisible) settingsOverlay.visibility = View.GONE
+            if (::detectionLogOverlay.isInitialized) detectionLogOverlay.visibility = View.GONE
+            if (setupOverride) EchoMuseRuntime.openSetupStep(null)
+            settingsWasOpen = false
+        }
+    }
+
+    /**
+     * Background slideshow driver (1 s tick): no photos means
+     * the plain background, exactly as before the feature. A
+     * pinned photo holds the show on it; otherwise the photo
+     * advances every SlideshowPolicy.SLIDE_INTERVAL_MS with the
+     * selected transition pattern (RANDOM resolves per switch).
+     * A manifest change (add / delete / pin) restarts the show
+     * from the pinned photo or the first one.
+     */
+    private fun tickSlideshow() {
+        if (slideSurfaces.isEmpty()) return
+        val st = EchoMuseRuntime.state.value
+        val count = st.slideshowCount
+        if (count == 0) {
+            if (slidesActive) hideSlides()
+            slideLoadedVersion = st.slideshowVersion
+            return
+        }
+        val now = System.currentTimeMillis()
+        val pinned = st.slideshowPinnedIndex.takeIf { it in 0 until count }
+        when {
+            st.slideshowVersion != slideLoadedVersion -> {
+                slideLoadedVersion = st.slideshowVersion
+                slideIndex = pinned ?: 0
+                slideLastSwitchMs = now
+                showSlide(slideIndex, animate = false)
+            }
+            pinned != null -> {
+                if (slideIndex != pinned) {
+                    slideIndex = pinned
+                    showSlide(slideIndex, animate = true)
+                }
+            }
+            count > 1 && now - slideLastSwitchMs >= SlideshowPolicy.SLIDE_INTERVAL_MS -> {
+                slideIndex = (slideIndex + 1) % count
+                slideLastSwitchMs = now
+                showSlide(slideIndex, animate = true)
+            }
+        }
+    }
+
+    private fun showSlide(index: Int, animate: Boolean) {
+        val file = EchoMuseRuntime.slideshowPhotoFile(index) ?: return
+        val bitmap = try {
+            BitmapFactory.decodeFile(file.absolutePath)
+        } catch (_: Exception) {
+            null
+        } ?: return
+        val transition = if (animate) {
+            EchoMuseRuntime.state.value.slideshowTransition.resolve(slideRandom.nextInt())
+        } else {
+            SlideTransition.NONE
+        }
+        if (!slidesActive) {
+            slidesActive = true
+            slideLakeViews.forEach { it.visibility = View.GONE }
+            slideScrims.forEach { it.visibility = View.VISIBLE }
+        }
+        slideSurfaces.forEach { it.show(bitmap, transition, SlideshowPolicy.SLIDE_INTERVAL_MS) }
+    }
+
+    private fun hideSlides() {
+        slidesActive = false
+        slideSurfaces.forEach { it.hide() }
+        slideScrims.forEach { it.visibility = View.GONE }
+        slideLakeViews.forEach { it.visibility = View.VISIBLE }
     }
 
     private fun updateClockText() {
@@ -2106,7 +2879,7 @@ class MainActivity : Activity() {
 
         if (stage != ScreenStage.STANDBY) walk.stop()
         // The live H.264 decoder and local avatar clips share the hardware decoder.
-        if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.videoCallEnabled)) releaseClip()
+        if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.callUsesVideo)) releaseClip()
         ensureStillBitmapLoaded(st.avatarAssets)
 
         when (stage) {
@@ -2194,6 +2967,13 @@ class MainActivity : Activity() {
             standbyNightBtn.contentDescription = if (st.nightDimEnabled) "通常の明るさ" else "夜間モード"
         }
         pinnedNoticeView.text = st.pinnedNotice.ifEmpty { if (!st.linkConnected) st.linkStatusText else "" }
+        if (::destLabelView.isInitialized) {
+            val destText = "宛先：" + st.destLabel
+            if (destLabelView.text.toString() != destText) {
+                destLabelView.text = destText
+                layoutDestPlate()
+            }
+        }
         val hasAvatar = st.errorSeverity == ErrorSeverity.NONE && st.avatarAssets.hasAnyMedia
         standbyPrimaryTitle.visibility = if (hasAvatar) View.GONE else View.VISIBLE
         if (hasAvatar) {
@@ -2249,7 +3029,8 @@ class MainActivity : Activity() {
         }
         val days: List<BoardDay> = if (enabled) board.weekly else emptyList()
         val weeklyKey = days.joinToString("|") {
-            it.dateLabel + it.weekdayLabel + it.weatherCode + it.tempMax + "/" + it.tempMin
+            it.dateLabel + it.weekdayLabel + it.weatherCode + it.tempMax + "/" + it.tempMin +
+                if (it.tempsActual) "A" else ""
         }
         if (weeklyKey != lastWeeklyKey) {
             lastWeeklyKey = weeklyKey
@@ -2272,6 +3053,12 @@ class MainActivity : Activity() {
                 } else {
                     "—"
                 }
+                // AMeDAS actuals (today after 17:00) read in
+                // light orange, apart from the white forecast
+                // columns.
+                col.temps.setTextColor(
+                    if (day.tempsActual) 0xFFFFB37A.toInt() else Color.WHITE,
+                )
             }
             for (i in days.size until weeklyColumns.size) {
                 weeklyColumns[i].root.visibility = View.INVISIBLE
@@ -2487,6 +3274,16 @@ class MainActivity : Activity() {
             setLandscapeLp(standbyAvatarVideo, 9, 19, 190, 190)
             standbyPrimaryTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, 15f)
             standbyPrimaryTitle.setPadding(29, 0, 29, 0)
+            // The nameplate straddles the shrunk disc (36,-14,208),
+            // riding higher than the disc's bottom edge: centered
+            // on the edge it would span y 179..209 and cover the
+            // calendar card's top frame (the card starts at
+            // y=198). Centered at 180 it spans y 165..195 — its
+            // bottom edge still crosses the disc's rim (194) by
+            // a pixel, so it reads as a nameplate, and clears
+            // the card frame by 3px.
+            destPlateCenterX = 140
+            destPlateBottomY = 180
         } else {
             setLandscapeLp(standbyAvatarHalo, 0, 0, 340, 340)
             standbyAvatarHalo.background = roundedBg(0x17FFFFFF, 170f)
@@ -2499,7 +3296,11 @@ class MainActivity : Activity() {
             setLandscapeLp(standbyAvatarVideo, 14, 29, 290, 290)
             standbyPrimaryTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, 23f)
             standbyPrimaryTitle.setPadding(44, 0, 44, 0)
+            // The nameplate straddles the full disc (11,11,318).
+            destPlateCenterX = 170
+            destPlateBottomY = 329
         }
+        layoutDestPlate()
         val cardH = if (landscapeCalBand) 110 else 152
         setLandscapeLp(landscapeCalCard, -86, 198, 452, cardH)
         val viewH = cardH - 40
@@ -2714,11 +3515,6 @@ class MainActivity : Activity() {
     private fun renderCall(st: EchoMuseUiState) {
         updateCallRemainingText()
         callName.text = st.museName
-        callMode.text = when {
-            !st.videoCallEnabled -> "音声通話"
-            st.liveVideoActive -> "映像通話  •  LIVE"
-            else -> "映像通話"
-        }
         val countdown = st.callPhase == CallPhase.LISTENING && st.hangupSeconds > 0
         callHeaderText.setTextColor(if (countdown) 0xFFFFD38A.toInt() else mint)
         callHeaderText.text = when (st.callPhase) {
@@ -2730,10 +3526,10 @@ class MainActivity : Activity() {
             CallPhase.IDLE -> ""
         }
         // Keep the surface attached while waiting for the first live frame.
-        val live = st.videoCallEnabled && st.liveVideoActive
+        val live = st.callUsesVideo && st.liveVideoActive
         callLiveVideoView.visibility = when {
             live -> View.VISIBLE
-            st.videoCallEnabled -> View.INVISIBLE
+            st.callUsesVideo -> View.INVISIBLE
             else -> View.GONE
         }
         if (live && st.liveVideoWidth > 0 && st.liveVideoHeight > 0 &&
@@ -2743,7 +3539,7 @@ class MainActivity : Activity() {
             applyAspectFitMatrix(callLiveVideoView, lastLiveVideoW, lastLiveVideoH)
         }
         val assets = st.avatarAssets
-        val clip = if (st.videoCallEnabled) null else when (st.callPhase) {
+        val clip = if (st.callUsesVideo) null else when (st.callPhase) {
             CallPhase.CONNECTING, CallPhase.WAKING_VM -> assets.wakingClip
             CallPhase.THINKING -> assets.workingClip
             else -> assets.idleClip
@@ -2885,7 +3681,7 @@ class MainActivity : Activity() {
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         sessionLimitButtons.forEach { (sec, button) -> button.selectOption(sec == st.sessionLimitSec) }
         kioskSwitch.isChecked = st.kioskEnabled
-        diagLogSwitch.isChecked = st.wakeDiagLogEnabled
+        detectionLogStatus.text = detectionLogSizeText(EchoMuseRuntime.detectionLogSizeBytes())
         boardSwitch.isChecked = st.boardEnabled
         val region = st.boardRegion
         regionPrefButton.text = region?.prefName ?: "未選択"
@@ -2898,6 +3694,14 @@ class MainActivity : Activity() {
         tokenStatus.text = if (st.hasSdkToken) "登録済み" else "未登録"
         pairStatus.text = st.bleName + " ・ " + if (st.isPaired) st.linkStatusText else "未接続"
         calendarStatus.text = if (st.calendarIcsSet) "設定済み" else "未設定"
+        destStatus.text = st.destLabel +
+            if (st.destEntryCount > 0) "（${st.destEntryCount}件）" else ""
+        slideshowStatus.text = when {
+            st.slideshowCount == 0 -> "未登録"
+            st.slideshowPinnedIndex >= 0 -> "${st.slideshowCount}枚・固定中"
+            else -> "${st.slideshowCount}枚"
+        }
+        transitionButton.text = transitionLabel(st.slideshowTransition)
     }
 
     private fun stillCacheKey(assets: AvatarAssets): String? {
