@@ -47,6 +47,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
 import jp.nuits.echomuse.board.ActiveWarnings
+import jp.nuits.echomuse.board.AnniversarySnapshot
+import jp.nuits.echomuse.board.AnniversaryUrls
 import jp.nuits.echomuse.board.AreaMaster
 import jp.nuits.echomuse.board.BOARD_STALE_MS
 import jp.nuits.echomuse.board.BoardRegion
@@ -75,6 +77,7 @@ import jp.nuits.echomuse.board.boardHttpGet
 import jp.nuits.echomuse.board.buildPrecipText
 import jp.nuits.echomuse.board.infoIntervalMs
 import jp.nuits.echomuse.board.parseActiveWarnings
+import jp.nuits.echomuse.board.parseAnniversaryApiBody
 import jp.nuits.echomuse.board.parseAmedasDayExtremes
 import jp.nuits.echomuse.board.parseAmedasStationCode
 import jp.nuits.echomuse.board.parseCurrentTemp
@@ -201,6 +204,11 @@ data class EchoMuseUiState(
     val boardAreaOptions: List<RegionOption> = emptyList(),
     val boardCityOptions: List<RegionOption> = emptyList(),
     val board: BoardSnapshot = BoardSnapshot(),
+    /** "What day is today" lines (Wikipedia anniversaries /
+     *  annual events for the snapshot's date). Not region-bound:
+     *  the same list applies everywhere in Japan. The UI shows
+     *  the items only while the snapshot's date is today. */
+    val anniversaries: AnniversarySnapshot = AnniversarySnapshot(),
     /** Destination chat for voice calls: the label to show on
      *  the standby screen (メイン while unset — the main chat,
      *  as always). The chat ID itself never enters the UI state;
@@ -2885,6 +2893,15 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     Log.w(TAG, "Board refresh failed", e)
                 }
                 try {
+                    if (_state.value.boardEnabled && _state.value.callPhase == CallPhase.IDLE) {
+                        refreshAnniversaries()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Anniversary refresh failed", e)
+                }
+                try {
                     refreshCalendar()
                 } catch (e: CancellationException) {
                     throw e
@@ -2893,6 +2910,41 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 }
                 delay(cycleMs)
             }
+        }
+    }
+
+    /**
+     * "What day is today" (今日はなんの日): the anniversary /
+     * annual-event lines of today's Japanese Wikipedia date
+     * article. Fetched on the board loop's cadence, but only
+     * when the stored snapshot is not already today's — so in
+     * practice once a day, plus retries after failures. A failed
+     * fetch keeps nothing: items from a previous day are dropped
+     * as soon as the date no longer matches, never shown stale
+     * (the UI also hides snapshots whose date is not today).
+     */
+    private fun refreshAnniversaries() {
+        val today = LocalDate.now()
+        val todayIso = today.toString()
+        val current = _state.value.anniversaries
+        if (current.dateIso == todayIso && current.items.isNotEmpty()) return
+        val body = boardHttpGet(AnniversaryUrls.apiUrl(today), 15_000, BoardUrls.BOARD_UA)
+        val items = if (body != null) {
+            try {
+                parseAnniversaryApiBody(body)
+            } catch (e: Exception) {
+                Log.w(TAG, "Anniversary parse failed", e)
+                null
+            }
+        } else {
+            null
+        }
+        if (items != null) {
+            _state.update { it.copy(anniversaries = AnniversarySnapshot(items, todayIso)) }
+            diagLog("Diag: Anniversaries updated date=$todayIso count=${items.size}")
+        } else if (current.dateIso != todayIso && current.items.isNotEmpty()) {
+            _state.update { it.copy(anniversaries = AnniversarySnapshot()) }
+            diagLog("Diag: Anniversaries cleared (fetch failed on a new day)")
         }
     }
 

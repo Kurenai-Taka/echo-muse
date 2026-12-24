@@ -59,6 +59,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import jp.nuits.echomuse.board.AnniversaryPolicy
 import jp.nuits.echomuse.board.BoardAlertLevel
 import jp.nuits.echomuse.board.BoardDay
 import jp.nuits.echomuse.board.bucketizeCalendarEvents
@@ -540,6 +541,14 @@ class MainActivity : Activity() {
     private fun makeDestPlate(sizePx: Int, radius: Float): TextView =
         label("", sizePx).apply {
             gravity = Gravity.CENTER
+            // On the phone, the system font's glyph ink reaches
+            // past the ascent/descent box that includeFontPadding
+            // =false lays out with, and the plate's text was
+            // clipped at its lower edge. Keeping the font padding
+            // in the layout there makes the layout box cover the
+            // font's full extents. The Echo's font renders the
+            // plate correctly as it is, so landscape is untouched.
+            includeFontPadding = portraitMode
             isSingleLine = true
             // One line, always: the plate's width is fixed (see
             // layoutDestPlate), and a label too long for it
@@ -582,6 +591,85 @@ class MainActivity : Activity() {
         lp.leftMargin = x
         lp.topMargin = y
         destLabelView.layoutParams = lp
+    }
+
+    // "What day is today" block (both layouts share the fields;
+    // only one layout is built per device): a small stack of
+    // single-line TextViews, one anniversary per line. Lines
+    // never wrap; a line too long for the block marquee-scrolls
+    // (the nameplate's technique), and items beyond one page
+    // rotate in page by page (see tickAnniversaries).
+    private lateinit var annivBlock: FrameLayout
+    private lateinit var annivLines: List<TextView>
+    private var annivRenderKey: String = ""
+    private var annivPageStartedMs: Long = 0L
+
+    private fun makeAnnivLine(sizePx: Int): TextView =
+        label("", sizePx).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.MARQUEE
+            marqueeRepeatLimit = -1
+            setHorizontallyScrolling(true)
+            isSelected = true
+            setTextColor(0xFFE8ECF7.toInt())
+        }
+
+    /** The block's heading, in the muted section-label colour
+     *  the cards use (e.g. the calendar card's heading). Short
+     *  enough never to need the marquee treatment. */
+    private fun makeAnnivLabel(sizePx: Int): TextView =
+        label("今日は何の日", sizePx).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            isSingleLine = true
+            setTextColor(0xFFB4C1DF.toInt())
+        }
+
+    /** Renders the anniversary block from the state: today's
+     *  items only (a snapshot dated any other day renders as
+     *  nothing, so yesterday's list can never linger past
+     *  midnight), paged by [AnniversaryPolicy]. */
+    private fun renderAnniversaries(st: EchoMuseUiState) {
+        if (!::annivBlock.isInitialized) return
+        val snap = st.anniversaries
+        val items = if (snap.dateIso == LocalDate.now().toString()) snap.items else emptyList()
+        if (items.isEmpty()) {
+            if (annivRenderKey.isNotEmpty()) {
+                annivRenderKey = ""
+                annivBlock.visibility = View.GONE
+            }
+            return
+        }
+        val pages = AnniversaryPolicy.pageCount(items.size)
+        val elapsed = if (annivPageStartedMs == 0L) 0L
+            else SystemClock.uptimeMillis() - annivPageStartedMs
+        val page = AnniversaryPolicy.pageIndex(elapsed, pages)
+        val key = snap.dateIso + "|" + page + "|" + items.hashCode()
+        if (key == annivRenderKey) return
+        annivRenderKey = key
+        val pageItems = AnniversaryPolicy.pageItems(items, page)
+        annivLines.forEachIndexed { i, line ->
+            val text = pageItems.getOrElse(i) { "" }
+            if (line.text.toString() != text) line.text = text
+        }
+        annivBlock.visibility = View.VISIBLE
+    }
+
+    /** Page rotation for the anniversary block, driven by the
+     *  1 s clock tick: the anchor is (re)started whenever the
+     *  rendered day changes, and renderAnniversaries derives
+     *  the current page from the elapsed time. */
+    private fun tickAnniversaries() {
+        if (!::annivBlock.isInitialized) return
+        val st = EchoMuseRuntime.state.value
+        val snap = st.anniversaries
+        val hasToday = snap.dateIso == LocalDate.now().toString() && snap.items.isNotEmpty()
+        if (!hasToday) {
+            annivPageStartedMs = 0L
+            return
+        }
+        if (annivPageStartedMs == 0L) annivPageStartedMs = SystemClock.uptimeMillis()
+        renderAnniversaries(st)
     }
 
     // Settings idle auto-return (see SettingsTimeout): the last
@@ -718,6 +806,7 @@ class MainActivity : Activity() {
                 updateCallRemainingText()
                 checkSettingsAutoReturn()
                 tickSlideshow()
+                tickAnniversaries()
                 if (portraitMode) {
                     // No burn-in walk on the phone: the card stack
                     // reflows instead, and the panel is the user's
@@ -1052,6 +1141,31 @@ class MainActivity : Activity() {
                 addView(precipTextView, FrameLayout.LayoutParams(398, 32).apply { leftMargin = 16; topMargin = 27 })
             }
             place(precipPanel, 5, 214, 430, 64)
+            // "What day is today": a heading plus three item
+            // lines in the open space to the right of the date
+            // line. The block starts at x=276: measured on the
+            // real screen, the clock digits' ink ends at x=257
+            // (tabular figures, so every HH:MM is the same width)
+            // and the old x=240 start tucked the heading into
+            // the digits' bottom-right corner. x=276 leaves a
+            // clear gap from the digits and from the date text
+            // (ends around x=220); the block runs to x=460,
+            // clear of the calendar card at panel x=500;
+            // vertically it ends at y=210, just above the
+            // precipitation panel at y=214. A child of the clock
+            // group, so the burn-in walk carries it with the
+            // clock. Hidden until anniversary data arrives.
+            annivBlock = FrameLayout(context).apply {
+                clipChildren = false
+                visibility = View.GONE
+            }
+            annivBlock.place(makeAnnivLabel(14), 0, 0, 184, 20)
+            annivLines = (0 until AnniversaryPolicy.LINES_PER_PAGE).map { i ->
+                val line = makeAnnivLine(19)
+                annivBlock.place(line, 0, 20 + i * 28, 184, 26)
+                line
+            }
+            place(annivBlock, 276, 106, 184, 104)
         }
         clockGroup = clock
         panel.place(clock, 35, 88, 440, 208)
@@ -1390,7 +1504,16 @@ class MainActivity : Activity() {
         // at a glance. A child of the avatar frame, added after
         // the card so it draws on top.
         destPlateCenterX = px(165)
-        destPlateBottomY = px(320)
+        // The plate sits fully ON the disc, its bottom edge
+        // (frame y=313) just above the disc's bottom edge
+        // (frame y=320). It used to straddle the rim, and the
+        // part of the pill below the rim was hidden behind the
+        // hero's lower layers — the pill's bottom border never
+        // showed. On the disc the whole frame, border included,
+        // stays visible; the text also clears the pill's lower
+        // edge (the phone's font ink reaches past the layout
+        // box, see makeDestPlate).
+        destPlateBottomY = px(290)
         destPlateHeight = px(46)
         destPlatePadH = px(22)
         destPlateMinW = px(170)
@@ -1400,6 +1523,20 @@ class MainActivity : Activity() {
         layoutDestPlate()
         addToStack(hero, px(500), px(30))
         clockGroup = hero
+
+        // "What day is today": a heading plus three anniversary
+        // lines directly above the talk button. A plain stack
+        // item (no card background), so with no data it
+        // collapses out of the stack entirely and the layout is
+        // exactly as before.
+        annivBlock = FrameLayout(this).apply { visibility = View.GONE }
+        annivBlock.place(makeAnnivLabel(px(30)), px(8), 0, px(984), px(44))
+        annivLines = (0 until AnniversaryPolicy.LINES_PER_PAGE).map { i ->
+            val line = makeAnnivLine(px(38))
+            annivBlock.place(line, px(8), px(48) + i * px(56), px(984), px(52))
+            line
+        }
+        addToStack(annivBlock, px(216), px(24))
 
         // Talk button (full-width pill; renderStandby styles it).
         talk = label("", px(54), true).apply {
@@ -1436,18 +1573,35 @@ class MainActivity : Activity() {
         weatherCard.place(todayHeading, px(40), px(26), px(920), px(48))
         todayIcon = WeatherIconView(this)
         weatherCard.place(todayIcon, px(40), px(92), px(120), px(120))
-        todayCondText = label("", px(64), true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        // The condition and temperature texts are single-line,
+        // always: at the old sizes the longest condition
+        // (晴れ時々くもり) and "最高 15°" wrapped inside their
+        // fixed-height boxes on the phone's font, and the
+        // wrapped second line was clipped at the box's lower
+        // edge. Slightly smaller sizes keep every text on one
+        // line, and the font padding stays in the layout (the
+        // nameplate's lesson) so glyph bottoms keep clear of
+        // the box edge.
+        todayCondText = label("", px(56), true).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            isSingleLine = true
+            includeFontPadding = true
+        }
         weatherCard.place(todayCondText, px(180), px(92), px(430), px(120))
-        todayTempMaxText = label("", px(52), true).apply {
+        todayTempMaxText = label("", px(48), true).apply {
             setTextColor(0xFFFFAB91.toInt())
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            isSingleLine = true
+            includeFontPadding = true
         }
-        weatherCard.place(todayTempMaxText, px(600), px(92), px(190), px(120))
-        todayTempMinText = label("", px(52), true).apply {
+        weatherCard.place(todayTempMaxText, px(595), px(92), px(200), px(120))
+        todayTempMinText = label("", px(48), true).apply {
             setTextColor(0xFF8ECBFF.toInt())
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            isSingleLine = true
+            includeFontPadding = true
         }
-        weatherCard.place(todayTempMinText, px(790), px(92), px(170), px(120))
+        weatherCard.place(todayTempMinText, px(800), px(92), px(165), px(120))
         val divider = View(this).apply { setBackgroundColor(0x21FFFFFF) }
         weatherCard.place(divider, px(40), px(236), px(920), px(2))
         precipPanel = FrameLayout(this).apply { visibility = View.GONE }
@@ -1889,7 +2043,11 @@ class MainActivity : Activity() {
         val switchW = if (portraitMode) spx(150) else 80
         val switchH = if (portraitMode) spx(72) else 36
         val switchMinW = if (portraitMode) spx(130) else 70
-        val contentH = if (portraitMode) firstRowY + rowPitch * 15 + rowH + spx(70) else 726
+        // Portrait line count: the 13 setting rows plus the
+        // portrait-only continuation lines (mode note, sensitivity,
+        // pair status, session-limit second line, destination
+        // buttons, slideshow buttons) = 18 lines, last index 17.
+        val contentH = if (portraitMode) firstRowY + rowPitch * 17 + rowH + spx(70) else 726
         // Rows live in a scrollable content frame so the list can
         // grow past the 480px-tall landscape canvas (v9 adds the
         // calendar row at the bottom); the header stays pinned
@@ -2049,6 +2207,12 @@ class MainActivity : Activity() {
         // Board region: three cycle buttons (prefecture / forecast
         // area / municipality). Each tap advances that stage; the
         // weather board stays empty until a region is selected.
+        // Portrait keeps the prefecture and area buttons on the
+        // label line and moves the municipality button to a
+        // divider-less second line: with the longest stage names
+        // all three in one row squeeze the label, the same crush
+        // the destination / slideshow rows had. Landscape has the
+        // width and keeps one line (verified on the real screen).
         val region = row("天気の地域")
         regionPrefButton = region.option("") { EchoMuseRuntime.cycleBoardRegionPref() }.apply {
             contentDescription = "地域・都道府県"
@@ -2056,8 +2220,15 @@ class MainActivity : Activity() {
         regionAreaButton = region.option("") { EchoMuseRuntime.cycleBoardRegionArea() }.apply {
             contentDescription = "地域・予報エリア"
         }
-        regionCityButton = region.option("") { EchoMuseRuntime.cycleBoardRegionCity() }.apply {
-            contentDescription = "地域・市町村"
+        if (portraitMode) {
+            val regionSub = row("", divider = false)
+            regionCityButton = regionSub.option("") { EchoMuseRuntime.cycleBoardRegionCity() }.apply {
+                contentDescription = "地域・市町村"
+            }
+        } else {
+            regionCityButton = region.option("") { EchoMuseRuntime.cycleBoardRegionCity() }.apply {
+                contentDescription = "地域・市町村"
+            }
         }
         // Calendar card feeds (ICS addresses). The addresses are
         // secrets and live only in the on-device preferences; the
@@ -2091,29 +2262,68 @@ class MainActivity : Activity() {
         // app); 編集 opens the ID + label editor.
         val dest = row("宛先チャット")
         destStatus = label("", statusSize).apply { setTextColor(0xFFB4C1DF.toInt()) }
-        dest.addView(destStatus)
-        dest.option("切替") { EchoMuseRuntime.cycleDestination() }
-        dest.option("新規作成") { EchoMuseRuntime.generateDestinationWithFixedLabel() }
-        dest.option("編集") {
-            overlay.visibility = View.GONE
-            showDestinationInputDialog()
+        if (portraitMode) {
+            // Portrait: status + three buttons do not fit beside
+            // the label (the label was squeezed until it wrapped
+            // mid-word), so the buttons take a divider-less
+            // second line, like the wake / pairing groups.
+            dest.addView(destStatus)
+            val destSub = row("", divider = false)
+            destSub.option("切替") { EchoMuseRuntime.cycleDestination() }
+            destSub.option("新規作成") { EchoMuseRuntime.generateDestinationWithFixedLabel() }
+            destSub.option("編集") {
+                overlay.visibility = View.GONE
+                showDestinationInputDialog()
+            }
+        } else {
+            dest.addView(destStatus)
+            dest.option("切替") { EchoMuseRuntime.cycleDestination() }
+            dest.option("新規作成") { EchoMuseRuntime.generateDestinationWithFixedLabel() }
+            dest.option("編集") {
+                overlay.visibility = View.GONE
+                showDestinationInputDialog()
+            }
         }
         // Background slideshow. Photos are added from the web
         // setup page; from here they can be pinned to one photo
         // or deleted, and the transition pattern chosen.
         val slideshow = row("背景写真")
         slideshowStatus = label("", statusSize).apply { setTextColor(0xFFB4C1DF.toInt()) }
-        slideshow.addView(slideshowStatus)
-        slideshow.option("固定") { showSlideshowPinDialog() }
-        slideshow.option("削除") { showSlideshowDeleteDialog() }
-        transitionButton = slideshow.option("") { EchoMuseRuntime.cycleSlideshowTransition() }.apply {
-            contentDescription = "切り替えパターン"
-        }
-        slideshow.option("Webから追加") {
-            overlay.visibility = View.GONE
-            webSetupQrShowLog = false
-            EchoMuseRuntime.startWebSetup()
-            webSetupOverlay.visibility = View.VISIBLE
+        if (portraitMode) {
+            // Portrait: four buttons beside the label squeezed
+            // the label to zero width (only the status stayed
+            // visible) and pushed the last button off the row's
+            // right edge. The buttons take a divider-less second
+            // line with compact padding, like the other portrait
+            // two-line groups.
+            slideshow.addView(slideshowStatus)
+            val slideSub = row("", divider = false)
+            slideSub.option("固定", optPadCompact) { showSlideshowPinDialog() }
+            slideSub.option("削除", optPadCompact) { showSlideshowDeleteDialog() }
+            transitionButton = slideSub.option("", optPadCompact) {
+                EchoMuseRuntime.cycleSlideshowTransition()
+            }.apply {
+                contentDescription = "切り替えパターン"
+            }
+            slideSub.option("Webから追加", optPadCompact) {
+                overlay.visibility = View.GONE
+                webSetupQrShowLog = false
+                EchoMuseRuntime.startWebSetup()
+                webSetupOverlay.visibility = View.VISIBLE
+            }
+        } else {
+            slideshow.addView(slideshowStatus)
+            slideshow.option("固定") { showSlideshowPinDialog() }
+            slideshow.option("削除") { showSlideshowDeleteDialog() }
+            transitionButton = slideshow.option("") { EchoMuseRuntime.cycleSlideshowTransition() }.apply {
+                contentDescription = "切り替えパターン"
+            }
+            slideshow.option("Webから追加") {
+                overlay.visibility = View.GONE
+                webSetupQrShowLog = false
+                EchoMuseRuntime.startWebSetup()
+                webSetupOverlay.visibility = View.VISIBLE
+            }
         }
         // Detection log: the settings list's last row. The
         // recording itself is always on (there is no toggle);
@@ -3010,6 +3220,7 @@ class MainActivity : Activity() {
             }
         }
         renderBoard(st)
+        renderAnniversaries(st)
     }
 
     // ---- Standby board (weather / warnings) ----
