@@ -1,11 +1,15 @@
-name: Draft X Post to Slack
+name: Slack Notify (SNS Draft)
 
-# main への push のたびに、X 投稿の下書きを生成して Slack へ送る。
+# 対象ブランチへの push のたびに、SNS 投稿の下書きを生成して Slack へ送る汎用ワークフロー。
 # 実際に投稿するかどうかは Slack を見て人間が判断する（Human-in-the-Loop）。
 # X API は使わないので課金は発生しない。
-# 動作には Secrets（GEMINI_API_KEY / SLACK_WEBHOOK_URL）の登録が必要。
-# 未設定の場合はエラーにせず、ジョブを成功扱いでスキップする
-# （フォーク直後のリポジトリで push のたびに失敗しないようにするため）。
+#
+# 必要な設定:
+#   Secrets   : GEMINI_API_KEY / SLACK_WEBHOOK_URL
+#   Variables : PROJECT_NAME / PROJECT_DESCRIPTION（任意。文案生成に使う表示名と説明）
+# Secrets 未設定の場合はエラーにせず、ジョブを成功扱いでスキップする
+# （導入直後のリポジトリで push のたびに失敗しないようにするため）。
+# 対象ブランチを変える場合は下の on.push.branches を編集する。
 
 on:
   push:
@@ -34,7 +38,7 @@ jobs:
             echo "enabled=true" >> "${GITHUB_OUTPUT}"
           else
             echo "enabled=false" >> "${GITHUB_OUTPUT}"
-            echo "::notice::GEMINI_API_KEY / SLACK_WEBHOOK_URL が未設定のため、X 投稿の下書き作成をスキップします。"
+            echo "::notice::GEMINI_API_KEY / SLACK_WEBHOOK_URL が未設定のため、投稿の下書き作成をスキップします。"
           fi
 
       - uses: actions/checkout@v4
@@ -88,4 +92,6 @@ jobs:
           COMMITS_FILE: ${{ runner.temp }}/commits.txt
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
-        run: python .github/scripts/draft_slack.py
+          PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+          PROJECT_DESCRIPTION: ${{ vars.PROJECT_DESCRIPTION }}
+        run: python .github/scripts/slack_notify.py

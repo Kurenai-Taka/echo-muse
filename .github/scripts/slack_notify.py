@@ -1,16 +1,31 @@
 #!/usr/bin/env python3
-"""push のたびに X 投稿の下書きを作り、Slack へ送るスクリプト。
+"""push のたびに SNS 投稿の下書きを作り、Slack へ送る汎用スクリプト。
+
+任意の GitHub リポジトリで使えるよう、プロジェクト固有の情報は
+すべて環境変数で外から渡す（このファイルには固有名詞を持たない）。
 
 - コミットメッセージ（COMMITS_FILE、1行 = "<短縮ハッシュ><TAB><件名>")を読み、
-  Gemini API で X 向けの短い文案を生成する
+  Gemini API で SNS 向けの短い文案を生成する
 - Gemini が使えない／失敗した場合は、コミットメッセージ先頭＋定型文の
   フォールバック文案を使う（下書き送信そのものは止めない）
 - Slack へは Block Kit で送信する：
     - 投稿文をコードブロックで表示（コピペ・編集用）
     - 今回のコミット一覧
     - X の Web Intent ボタン（投稿文が入力済みの投稿画面が開く）
-    - Threads の Web Intent ボタン（同じ文案が入力済みの投稿画面が開く）
+    - Threads の Web Intent ボタン（同じ文案が入力済みの投稿画面が開く、無効化可）
 - 秘密情報は環境変数からのみ受け取る（このファイルには含めない）
+
+環境変数:
+  SLACK_WEBHOOK_URL    (必須) Slack Incoming Webhook の URL
+  GEMINI_API_KEY       (任意) 無い場合はフォールバック文案を使う
+  GEMINI_MODEL         (任意) 既定: gemini-2.5-flash
+  COMMITS_FILE         (任意) 既定: commits.txt
+  REPO_URL             (任意) 投稿文末尾に付ける URL。空なら付けない
+  PROJECT_NAME         (任意) 表示名。空なら REPO_URL の末尾から推定
+  PROJECT_DESCRIPTION  (任意) 文案生成プロンプトに入れるプロジェクト説明
+  REF_NAME             (任意) push されたブランチ名（通知文に表示）
+  POST_CHAR_LIMIT      (任意) 文案の目標文字数。既定: 100
+  ENABLE_THREADS       (任意) "false" で Threads ボタンを出さない。既定: true
 """
 
 import json
@@ -19,12 +34,31 @@ import sys
 import urllib.parse
 import urllib.request
 
-REPO_URL = os.environ.get("REPO_URL", "https://github.com/Kurenai-Taka/echo-muse")
-COMMITS_FILE = os.environ.get("COMMITS_FILE", "commits.txt")
 SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+COMMITS_FILE = os.environ.get("COMMITS_FILE", "commits.txt")
+REPO_URL = os.environ.get("REPO_URL", "")
+REF_NAME = os.environ.get("REF_NAME", "")
+ENABLE_THREADS = os.environ.get("ENABLE_THREADS", "true").lower() != "false"
 MAX_COMMITS = 20
+
+try:
+    POST_CHAR_LIMIT = int(os.environ.get("POST_CHAR_LIMIT", "100"))
+except ValueError:
+    POST_CHAR_LIMIT = 100
+
+
+def project_name():
+    """表示名を決める。PROJECT_NAME > REPO_URL の末尾 > 汎用名。"""
+    name = os.environ.get("PROJECT_NAME", "").strip()
+    if name:
+        return name
+    if REPO_URL:
+        tail = REPO_URL.rstrip("/").rsplit("/", 1)[-1]
+        if tail:
+            return tail
+    return "このプロジェクト"
 
 
 def read_commits():
@@ -50,7 +84,7 @@ def read_commits():
 def fallback_draft(commits):
     """Gemini が使えないときの定型文案。"""
     first = commits[0][1] if commits else "更新がありました"
-    return f"echo-muse を更新しました。\n\n{first}"
+    return f"{project_name()} を更新しました。\n\n{first}"
 
 
 def gemini_draft(commits):
@@ -64,13 +98,18 @@ def gemini_draft(commits):
         print(f"google-genai not available: {e}", file=sys.stderr)
         return None
 
+    name = project_name()
+    description = os.environ.get("PROJECT_DESCRIPTION", "").strip()
+    project_line = f"GitHub リポジトリ「{name}」"
+    if description:
+        project_line += f"（{description}）"
     subjects = "\n".join(f"- {s}" for _, s in commits)
     prompt = f"""あなたは開発者アカウントの SNS 運用担当です。
-GitHub リポジトリ「echo-muse」（Echo Show 5 第1世代向けの Muse 音声端末アプリ）へ
+{project_line}へ
 push されたコミット一覧をもとに、X（旧 Twitter）投稿用の文案を作成してください。
 
 【制約条件】
-- 日本語で 100 文字以内（URL は後で自動付与するため含めないこと）
+- 日本語で {POST_CHAR_LIMIT} 文字以内（URL は後で自動付与するため含めないこと）
 - 変更内容が伝わる、簡潔で興味を引く文にすること
 - 絵文字は 1〜2 個まで
 - ハッシュタグは最大 2 個まで
@@ -118,7 +157,7 @@ def main():
         return 0
 
     draft_body = gemini_draft(commits) or fallback_draft(commits)
-    tweet_text = f"{draft_body}\n{REPO_URL}"
+    tweet_text = f"{draft_body}\n{REPO_URL}" if REPO_URL else draft_body
     intent_url = "https://twitter.com/intent/tweet?text=" + urllib.parse.quote(tweet_text)
     # Threads の公式 Web インテントは text と url を分けて受け取る。
     # text に URL 入り本文をそのまま渡すと URL が二重になるため、
@@ -126,8 +165,7 @@ def main():
     threads_intent_url = (
         "https://www.threads.com/intent/post?text="
         + urllib.parse.quote(draft_body)
-        + "&url="
-        + urllib.parse.quote(REPO_URL)
+        + ("&url=" + urllib.parse.quote(REPO_URL) if REPO_URL else "")
     )
 
     # コードブロック表示用にバッククォートの連続を無害化する
@@ -136,14 +174,40 @@ def main():
         f"• `{h}` {s}" if h else f"• {s}" for h, s in commits
     )
 
+    branch_note = f"（{REF_NAME} への push）" if REF_NAME else "（push）"
+    buttons = [
+        {
+            "type": "button",
+            "text": {
+                "type": "plain_text",
+                "text": "Xで投稿画面を開く（自動入力）",
+                "emoji": True,
+            },
+            "url": intent_url,
+            "style": "primary",
+        },
+    ]
+    if ENABLE_THREADS:
+        buttons.append(
+            {
+                "type": "button",
+                "text": {
+                    "type": "plain_text",
+                    "text": "Threadsで投稿画面を開く（自動入力）",
+                    "emoji": True,
+                },
+                "url": threads_intent_url,
+            }
+        )
+
     payload = {
-        "text": f"📝 X投稿案が生成されました（push）\n```{tweet_for_block}```",
+        "text": f"📝 X投稿案が生成されました{branch_note}\n```{tweet_for_block}```",
         "blocks": [
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": "📝 *X投稿案が生成されました*（main への push）\n"
+                    "text": f"📝 *X投稿案が生成されました*{branch_note}\n"
                             "投稿する場合は下のボタンから。編集したい場合はこの文をコピーしてください：\n"
                             f"```{tweet_for_block}```",
                 },
@@ -157,27 +221,7 @@ def main():
             },
             {
                 "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "text": {
-                            "type": "plain_text",
-                            "text": "Xで投稿画面を開く（自動入力）",
-                            "emoji": True,
-                        },
-                        "url": intent_url,
-                        "style": "primary",
-                    },
-                    {
-                        "type": "button",
-                        "text": {
-                            "type": "plain_text",
-                            "text": "Threadsで投稿画面を開く（自動入力）",
-                            "emoji": True,
-                        },
-                        "url": threads_intent_url,
-                    },
-                ],
+                "elements": buttons,
             },
         ],
     }
