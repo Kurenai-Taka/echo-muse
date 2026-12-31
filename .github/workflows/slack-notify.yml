@@ -1,16 +1,5 @@
 name: Slack Notify (SNS Draft)
 
-# 対象ブランチへの push のたびに、SNS 投稿の下書きを生成して Slack へ送る汎用ワークフロー。
-# 実際に投稿するかどうかは Slack を見て人間が判断する（Human-in-the-Loop）。
-# X API は使わないので課金は発生しない。
-#
-# 必要な設定:
-#   Secrets   : GEMINI_API_KEY / SLACK_WEBHOOK_URL
-#   Variables : PROJECT_NAME / PROJECT_DESCRIPTION（任意。文案生成に使う表示名と説明）
-# Secrets 未設定の場合はエラーにせず、ジョブを成功扱いでスキップする
-# （導入直後のリポジトリで push のたびに失敗しないようにするため）。
-# 対象ブランチを変える場合は下の on.push.branches を編集する。
-
 on:
   push:
     branches:
@@ -21,77 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  draft:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    # ブランチ削除 push では発火しない
-    if: github.event.deleted != true
-    steps:
-      # Secrets 未設定なら以降のステップをすべてスキップする（ジョブ自体は成功）
-      - name: Check secrets
-        id: check_secrets
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-        run: |
-          if [ -n "${GEMINI_API_KEY}" ] && [ -n "${SLACK_WEBHOOK_URL}" ]; then
-            echo "enabled=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "enabled=false" >> "${GITHUB_OUTPUT}"
-            echo "::notice::GEMINI_API_KEY / SLACK_WEBHOOK_URL が未設定のため、投稿の下書き作成をスキップします。"
-          fi
-
-      - uses: actions/checkout@v4
-        if: steps.check_secrets.outputs.enabled == 'true'
-        with:
-          # before..after の範囲をたどるため全履歴を取得する
-          fetch-depth: 0
-
-      - name: Set up Python
-        if: steps.check_secrets.outputs.enabled == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install dependencies
-        if: steps.check_secrets.outputs.enabled == 'true'
-        run: pip install google-genai
-
-      # コミットメッセージは env 経由で受け取り、ファイルへ書き出す
-      # （run: の中に ${{ }} を直接展開しない＝インジェクション対策）
-      - name: Collect commit messages
-        if: steps.check_secrets.outputs.enabled == 'true'
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.event.after }}
-        run: |
-          set -euo pipefail
-          OUT="${RUNNER_TEMP}/commits.txt"
-          : > "${OUT}"
-          if [ "${EVENT_NAME}" = "push" ]; then
-            if [ "${BEFORE}" != "0000000000000000000000000000000000000000" ] \
-               && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-              git log --format='%h%x09%s' "${BEFORE}..${AFTER}" > "${OUT}" || true
-            else
-              # 初回 push など before が使えない場合は直近 20 件まで
-              git log --format='%h%x09%s' -n 20 "${AFTER}" > "${OUT}" || true
-            fi
-          else
-            # 手動実行時は直近 10 件
-            git log --format='%h%x09%s' -n 10 > "${OUT}" || true
-          fi
-          echo "collected commits:"
-          cat "${OUT}"
-
-      - name: Generate draft and send to Slack
-        if: steps.check_secrets.outputs.enabled == 'true'
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          COMMITS_FILE: ${{ runner.temp }}/commits.txt
-          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-          REF_NAME: ${{ github.ref_name }}
-          PROJECT_NAME: ${{ vars.PROJECT_NAME }}
-          PROJECT_DESCRIPTION: ${{ vars.PROJECT_DESCRIPTION }}
-        run: python .github/scripts/slack_notify.py
+  call-draft:
+    uses: Kurenai-Taka/common-workflows/.github/workflows/sns-draft.yml@main
+    with:
+      project_name: ${{ vars.PROJECT_NAME }}
+      project_description: ${{ vars.PROJECT_DESCRIPTION }}
+    secrets: inherit
